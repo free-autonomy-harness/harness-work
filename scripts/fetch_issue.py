@@ -115,7 +115,8 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     issue = api_get(f"/repos/{args.repo}/issues/{args.issue}", token)
-    bot_login = str((api_get("/user", token) or {}).get("login") or "")
+    # GET /user недоступен installation token GitHub App (403).
+    bot_login = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or "free-autonomy-harness-bot[bot]"
     state = load_state(token, args.repo, args.issue, bot_login=bot_login)
     try:
         iteration = int(state.get("iteration", 0) or 1) + 1 if state else 1

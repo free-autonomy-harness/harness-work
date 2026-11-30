@@ -86,7 +86,8 @@ def main() -> int:
         print("error: GH_TOKEN is required", file=sys.stderr)
         return 1
 
-    bot = str((api("GET", "/user", token) or {}).get("login") or "")
+    # Installation token GitHub App не может вызывать /user (403).
+    bot = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or "free-autonomy-harness-bot[bot]"
     comments: list[dict[str, Any]] = []
     page = 1
     while True:

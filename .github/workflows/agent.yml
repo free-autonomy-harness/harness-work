@@ -1,5 +1,5 @@
 name: work / agent
-run-name: agent ${{ inputs.target }} #${{ inputs.issue }}
+run-name: agent ${{ inputs.target }} issue-${{ inputs.issue }}
 on:
   workflow_dispatch:
     inputs:
@@ -168,22 +168,22 @@ jobs:
 
       - name: Job summary
         if: always()
+        env:
+          METADATA: ${{ toJSON(steps.*.outputs) }}
         run: |
-          {
-            echo "## work / agent"
-            python3 - <<'PY'
-            import json
-            from pathlib import Path
-            path = Path("out/meta.json")
-            if path.exists():
-                meta = json.loads(path.read_text(encoding="utf-8"))
-                print(f"- status: {meta.get('status')}")
-                print(f"- route: {meta.get('route')}")
-                print(f"- model: {meta.get('model')}")
-                print(f"- attempts: {len(meta.get('attempts') or [])}")
-                if meta.get("error"):
-                    print(f"- error: {str(meta['error'])[:200]}")
-            else:
-                print("- meta.json missing")
-            PY
-          } >> "$GITHUB_STEP_SUMMARY"
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import json
+          from pathlib import Path
+          print("## work / agent")
+          path = Path("out/meta.json")
+          if path.exists():
+              meta = json.loads(path.read_text(encoding="utf-8"))
+              print(f"- status: {meta.get('status')}")
+              print(f"- route: {meta.get('route')}")
+              print(f"- model: {meta.get('model')}")
+              print(f"- attempts: {len(meta.get('attempts') or [])}")
+              if meta.get("error"):
+                  print(f"- error: {str(meta['error'])[:200]}")
+          else:
+              print("- meta.json missing")
+          PY

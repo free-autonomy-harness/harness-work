@@ -37,7 +37,9 @@ def api(method: str, path: str, token: str, data: dict | None = None) -> dict | 
 
 
 def parse_run_name(name: str) -> tuple[str | None, int | None]:
-    match = re.search(r"agent\s+([a-z0-9_-]+)\s+#(\d+)", name or "", re.IGNORECASE)
+    match = re.search(
+        r"agent\s+([a-z0-9_-]+)\s+(?:#|issue-)(\d+)", name or "", re.IGNORECASE
+    )
     if not match:
         return None, None
     return match.group(1), int(match.group(2))
@@ -47,7 +49,7 @@ def update_progress(
     token: str, repo: str, issue: int, stage: str, state: str, detail: str
 ) -> None:
     try:
-        bot = str((api("GET", "/user", token) or {}).get("login") or "")
+        bot = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or "free-autonomy-harness-bot[bot]"
         comments: list[dict[str, Any]] = []
         page = 1
         while True:
