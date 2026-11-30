@@ -17,8 +17,7 @@ from typing import Any
 from progress import MARKER, render, redact
 
 
-def api(method: str, path: str, token: str, data: dict | None = None, max_size: int = 1_000_000) -> dict | None:
-    """Call GitHub API with response size limit."""
+def api(method: str, path: str, token: str, data: dict | None = None) -> dict | None:
     body = json.dumps(data).encode() if data is not None else None
     req = urllib.request.Request(
         f"https://api.github.com{path}",
@@ -34,7 +33,8 @@ def api(method: str, path: str, token: str, data: dict | None = None, max_size: 
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            payload = resp.read(max_size)
+            # Limit response size to 1MB to prevent memory issues
+            payload = resp.read(1_000_000)
             return json.loads(payload) if payload else None
     except urllib.error.HTTPError as exc:
         # 404 on DELETE label is fine; other errors we log and swallow
@@ -65,7 +65,7 @@ def update_progress(
         bot = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or "free-autonomy-harness-bot[bot]"
         comments: list[dict[str, Any]] = []
         page = 1
-        max_pages = 10  # Limit to 10 pages (1000 comments max)
+        max_pages = 10  # Limit to 10 pages to avoid excessive API calls
         while page <= max_pages:
             batch = api(
                 "GET",
@@ -76,6 +76,8 @@ def update_progress(
             if len(batch) < 100:
                 break
             page += 1
+        if page > max_pages:
+            print(f"[progress] Warning: reached max pages ({max_pages}), some comments may be missed", file=sys.stderr)
         progress: dict[str, Any] = {}
         comment_id: int | None = None
         for comment in reversed(comments):

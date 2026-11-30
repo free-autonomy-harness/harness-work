@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from scripts.redact import redact
+from scripts.redact import redact  # noqa: E402
 
 DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"
 NVIDIA_GLM53_FLASH = "z-ai/glm-5.3-flash"
@@ -372,13 +372,13 @@ def run_route(
         proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
         duration = round(time.monotonic() - started, 2)
         output = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
-        log_path.write_text(redact(output, extra_secrets=list(env_values.values())), encoding="utf-8")
+        log_path.write_text(redact(output, env_values.values()), encoding="utf-8")
         if proc.returncode != 0:
             return {
                 "route": route["name"],
                 "exit": proc.returncode,
                 "duration_s": duration,
-                "error": f"exit {proc.returncode}: {redact(proc.stderr[-2000:], extra_secrets=list(env_values.values()))}",
+                "error": f"exit {proc.returncode}: {redact(proc.stderr[-2000:], env_values.values())}",
             }
         return {"route": route["name"], "exit": 0, "duration_s": duration, "error": None}
     except subprocess.TimeoutExpired as exc:
@@ -390,7 +390,7 @@ def run_route(
         if isinstance(err, bytes):
             err = err.decode("utf-8", "replace")
         log_path.write_text(
-            redact(f"timeout after {timeout}s\n{out}\n{err}", extra_secrets=list(env_values.values())),
+            redact(f"timeout after {timeout}s\n{out}\n{err}", env_values.values()),
             encoding="utf-8",
         )
         return {
