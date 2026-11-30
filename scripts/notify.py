@@ -12,6 +12,9 @@ import sys
 import urllib.error
 import urllib.request
 from pathlib import Path
+from typing import Any
+
+from progress import MARKER, render
 
 
 def api(method: str, path: str, token: str, data: dict | None = None) -> dict | None:
@@ -38,6 +41,55 @@ def parse_run_name(name: str) -> tuple[str | None, int | None]:
     if not match:
         return None, None
     return match.group(1), int(match.group(2))
+
+
+def update_progress(
+    token: str, repo: str, issue: int, stage: str, state: str, detail: str
+) -> None:
+    try:
+        bot = str((api("GET", "/user", token) or {}).get("login") or "")
+        comments: list[dict[str, Any]] = []
+        page = 1
+        while True:
+            batch = api(
+                "GET",
+                f"/repos/{repo}/issues/{issue}/comments?per_page=100&page={page}",
+                token,
+            ) or []
+            comments.extend(batch)
+            if len(batch) < 100:
+                break
+            page += 1
+        progress: dict[str, Any] = {}
+        comment_id: int | None = None
+        for comment in reversed(comments):
+            author = str((comment.get("user") or {}).get("login") or "")
+            if bot and author != bot:
+                continue
+            body = str(comment.get("body") or "")
+            if MARKER not in body:
+                continue
+            payload = body.split(MARKER, 1)[1].strip()
+            if payload.startswith("```"):
+                payload = payload.split("```")[1].strip()
+            start, end = payload.find("{"), payload.rfind("}")
+            if start >= 0 and end > start:
+                try:
+                    parsed = json.loads(payload[start : end + 1])
+                    if isinstance(parsed, dict):
+                        progress = parsed
+                except json.JSONDecodeError:
+                    pass
+            comment_id = int(comment["id"])
+            break
+        progress[stage] = {"state": state, "detail": detail[:300]}
+        rendered = render(progress)
+        if comment_id is not None:
+            api("PATCH", f"/repos/{repo}/issues/comments/{comment_id}", token, {"body": rendered})
+        else:
+            api("POST", f"/repos/{repo}/issues/{issue}/comments", token, {"body": rendered})
+    except Exception as exc:  # noqa: BLE001
+        print(f"[progress] cannot update issue: {exc}", file=sys.stderr)
 
 
 def main() -> int:
@@ -99,8 +151,22 @@ def main() -> int:
             token,
             {"labels": ["harness:failed"]},
         )
+        update_progress(token, core_repo, issue, "agent", "failed", detail[:300])
         print(f"agent failed, publish skipped: {detail}")
         return 0
+
+    route = str((meta or {}).get("route") or "unknown")
+    model = str((meta or {}).get("model") or "unknown")
+    update_progress(
+        token,
+        core_repo,
+        issue,
+        "agent",
+        "done",
+        f"route={route}, model={model}, attempts={len((meta or {}).get('attempts') or [])}",
+    )
+    update_progress(token, core_repo, issue, "patch", "done", "патч собран")
+    update_progress(token, core_repo, issue, "verify", "running", "guard и verify target")
 
     ref = (api("GET", f"/repos/{core_repo}", token) or {}).get("default_branch", "main")
     api(

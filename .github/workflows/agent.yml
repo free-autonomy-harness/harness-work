@@ -71,7 +71,7 @@ jobs:
           repositories: ${{ steps.repos.outputs.target_name }}
           permission-contents: read
 
-      - name: Issue read token
+      - name: Issue token
         id: issue-token
         uses: actions/create-github-app-token@v2
         with:
@@ -79,7 +79,7 @@ jobs:
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.repos.outputs.issue_name }}
-          permission-issues: read
+          permission-issues: write
 
       - name: Checkout target at base SHA
         uses: actions/checkout@v4
@@ -108,6 +108,19 @@ jobs:
             --template work/scripts/prompt.md \
             --out-dir out \
             --verify-json "$VERIFY_JSON"
+
+      - name: Report agent started
+        env:
+          GH_TOKEN: ${{ steps.issue-token.outputs.token }}
+          ISSUE_REPO: ${{ inputs.issue_repo }}
+          ISSUE: ${{ inputs.issue }}
+          TARGET: ${{ inputs.target }}
+          BASE_SHA: ${{ inputs.base_sha }}
+        run: |
+          python work/scripts/progress.py \
+            --repo "$ISSUE_REPO" --issue "$ISSUE" \
+            --stage agent --state running \
+            --detail "target=$TARGET base=${BASE_SHA:0:12}, запуск контейнера"
 
       - name: Run Hermes model chain
         env:
