@@ -11,7 +11,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from scripts.redact import redact
+from scripts.redact import redact  # noqa: E402
 
 MARKER = "<!-- harness-progress v1 -->"
 API = "https://api.github.com"
