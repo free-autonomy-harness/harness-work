@@ -47,6 +47,9 @@ ALWAYS_ALLOWED=(
     "registry.npmjs.org"     # for npm if needed
     "pypi.org"               # for pip if needed
     "files.pythonhosted.org"
+    "raw.githubusercontent.com"  # легальные ассеты с лицензией (allow-assets)
+    "upload.wikimedia.org"
+    "images.unsplash.com"
 )
 
 # Resolve domain to IPs (IPv4 only for simplicity)
@@ -116,6 +119,18 @@ done
 
 # Log dropped packets (for debugging); non-fatal if the kernel lacks xt_LOG.
 iptables -A OUTPUT -j LOG --log-prefix "[EGRESS-DROP] " --log-level 4 2>/dev/null || true
+
+# IPv6 не должен обходить OUTPUT DROP: если демен включил IPv6, политика
+# iptables не распространяется на ip6tables.
+if command -v ip6tables >/dev/null 2>&1; then
+  ip6tables -F OUTPUT 2>/dev/null || true
+  ip6tables -P OUTPUT DROP 2>/dev/null || true
+  ip6tables -A OUTPUT -o lo -j ACCEPT 2>/dev/null || true
+  ip6tables -A OUTPUT -m conntrack --ctstate ESTABLISHED,RELATED -j ACCEPT 2>/dev/null || true
+  log "IPv6 OUTPUT default DROP configured"
+else
+  log "WARNING: ip6tables missing, IPv6 egress is not restricted"
+fi
 
 log "Iptables configured. Starting Hermes..."
 log "Command: ${ORIGINAL_CMD[*]}"

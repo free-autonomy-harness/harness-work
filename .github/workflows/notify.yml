@@ -41,6 +41,7 @@ jobs:
           owner: ${{ github.repository_owner }}
           repositories: ${{ steps.core.outputs.name }}
           permission-actions: write
+          permission-issues: write
 
       - name: Dispatch core/publish
         env:

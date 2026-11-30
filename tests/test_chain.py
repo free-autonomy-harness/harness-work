@@ -150,6 +150,31 @@ class ChainTest(unittest.TestCase):
         self.assertIn("HERMES_WRITE_SAFE_ROOT=/workspace", joined)
         self.assertIn("/opt/data", joined)
 
+    def test_verify_uses_patch_not_ignored_workspace_files(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        base = Path(tmp.name) / "base"
+        workspace = Path(tmp.name) / "workspace"
+        base.mkdir()
+        git(base, "init", "-q")
+        git(base, "config", "user.name", "test")
+        git(base, "config", "user.email", "test@local")
+        (base / "README.md").write_text("base\n", encoding="utf-8")
+        (base / ".gitignore").write_text("ignored.json\n", encoding="utf-8")
+        git(base, "add", "-A")
+        git(base, "commit", "-qm", "base")
+
+        run_chain.reset_workspace(base, workspace)
+        (workspace / "README.md").write_text("# Sandbox\n", encoding="utf-8")
+        (workspace / "ignored.json").write_text("{}\n", encoding="utf-8")
+        patch = Path(tmp.name) / "patch.diff"
+        _, files = run_chain.make_patch(base, workspace, patch)
+        self.assertNotIn("ignored.json", files)
+
+        checks = [{"name": "ignored-not-in-patch", "run": "test ! -f ignored.json"}]
+        results = run_chain.verify_patch(base, workspace, checks, patch=patch)
+        self.assertTrue(results[0]["ok"])
+        tmp.cleanup()
+
     def test_verify_patch_checks_workspace_files(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         base = Path(tmp.name) / "base"

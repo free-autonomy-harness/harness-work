@@ -62,6 +62,7 @@ def main() -> int:
     artifact_dir = Path(os.environ.get("ARTIFACT_DIR", "artifact"))
     target: str | None = None
     issue: int | None = None
+    meta: dict | None = None
     meta_path = artifact_dir / "meta.json"
     if meta_path.exists():
         meta = json.loads(meta_path.read_text(encoding="utf-8"))
@@ -73,6 +74,33 @@ def main() -> int:
     if not target or not issue:
         print(f"error: cannot determine target/issue from run {run_id}", file=sys.stderr)
         return 1
+
+    conclusion = str(run.get("conclusion") or "")
+    failed = conclusion != "success" or (meta is not None and meta.get("status") != "success")
+    if failed:
+        reason = ""
+        if meta:
+            reason = str(meta.get("error") or "")
+            for attempt in meta.get("attempts") or []:
+                reason += f"\n{attempt.get('route')}: {attempt.get('error') or attempt.get('exit')}"
+        detail = f"work/agent завершился с `{conclusion or 'unknown'}`" + (
+            f": {reason[:800]}" if reason else ""
+        )
+        api(
+            "POST",
+            f"/repos/{core_repo}/issues/{issue}/comments",
+            token,
+            {"body": f"## Harness: агент не дал патч\n\n{detail}\n\nRun: {run.get('html_url')}"},
+        )
+        api("DELETE", f"/repos/{core_repo}/issues/{issue}/labels/harness%3Aactive", token)
+        api(
+            "POST",
+            f"/repos/{core_repo}/issues/{issue}/labels",
+            token,
+            {"labels": ["harness:failed"]},
+        )
+        print(f"agent failed, publish skipped: {detail}")
+        return 0
 
     ref = (api("GET", f"/repos/{core_repo}", token) or {}).get("default_branch", "main")
     api(

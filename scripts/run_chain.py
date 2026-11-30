@@ -151,7 +151,11 @@ def make_patch(base: Path, workspace: Path, out_patch: Path) -> tuple[Path, list
 
 
 def verify_patch(
-    base: Path, workspace: Path, checks: list[dict[str, Any]], target: str = ""
+    base: Path,
+    workspace: Path,
+    checks: list[dict[str, Any]],
+    target: str = "",
+    patch: Path | None = None,
 ) -> list[dict[str, Any]]:
     """Прогнать verify-команды target по патчу до того, как считать маршрут успешным.
 
@@ -163,10 +167,14 @@ def verify_patch(
     tmp = Path(tempfile.mkdtemp(prefix="harness-verify-"))
     worktree = tmp / "verifyrepo"
     results: list[dict[str, Any]] = []
-    env = os.environ.copy()
-    env.setdefault("CI", "1")
-    if target:
-        env["HARNESS_TARGET"] = target
+    # Проверки манифеста не должны видеть NVIDIA_API_KEY или App-токены.
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "HOME": os.environ.get("HOME", "/tmp"),
+        "LANG": os.environ.get("LANG", "C.UTF-8"),
+        "CI": "1",
+        "HARNESS_TARGET": target,
+    }
     try:
         added = subprocess.run(
             ["git", "-C", str(base), "worktree", "add", "--detach", str(worktree), "HEAD"],
@@ -175,13 +183,24 @@ def verify_patch(
         )
         if added.returncode != 0:
             raise ChainError(f"verify worktree add failed: {added.stderr[-2000:]}")
-        synced = subprocess.run(
-            ["rsync", "-a", "--delete", *RSYNC_EXCLUDES, f"{workspace}/", f"{worktree}/"],
-            text=True,
-            capture_output=True,
-        )
-        if synced.returncode != 0:
-            raise ChainError(f"verify worktree sync failed: {synced.stderr[-2000:]}")
+        if patch is not None:
+            # Проверяем ровно тот патч, который уйдёт в publish: rsync workspace
+            # может включать .gitignore-файлы, которых не будет в PR.
+            applied = subprocess.run(
+                ["git", "-C", str(worktree), "apply", "--index", "--binary", "--whitespace=nowarn", str(patch)],
+                text=True,
+                capture_output=True,
+            )
+            if applied.returncode != 0:
+                raise ChainError(f"verify patch apply failed: {applied.stderr[-2000:]}")
+        else:
+            synced = subprocess.run(
+                ["rsync", "-a", "--delete", *RSYNC_EXCLUDES, f"{workspace}/", f"{worktree}/"],
+                text=True,
+                capture_output=True,
+            )
+            if synced.returncode != 0:
+                raise ChainError(f"verify worktree sync failed: {synced.stderr[-2000:]}")
         for check in checks:
             name = str(check.get("name") or "check")
             command = str(check.get("run") or "")
@@ -340,8 +359,18 @@ def run_route(
                 "error": f"exit {proc.returncode}: {redact(proc.stderr[-2000:], env_values.values())}",
             }
         return {"route": route["name"], "exit": 0, "duration_s": duration, "error": None}
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as exc:
         subprocess.run(["docker", "rm", "-f", container_name], text=True, capture_output=True)
+        out = (exc.stdout or b"") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+        err = (exc.stderr or b"") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+        if isinstance(out, bytes):
+            out = out.decode("utf-8", "replace")
+        if isinstance(err, bytes):
+            err = err.decode("utf-8", "replace")
+        log_path.write_text(
+            redact(f"timeout after {timeout}s\n{out}\n{err}", env_values.values()),
+            encoding="utf-8",
+        )
         return {
             "route": route["name"],
             "exit": None,
@@ -375,7 +404,7 @@ def sha256(path: Path) -> str:
     return digest.hexdigest()
 
 
-def main(argv: list[str] | None = None) -> int:
+def _main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--chain", default=str(Path(__file__).with_name("model_chain.json")))
     parser.add_argument("--prompt", required=True)
@@ -450,7 +479,7 @@ def main(argv: list[str] | None = None) -> int:
 
         if verify_checks:
             try:
-                check_results = verify_patch(base, workspace, verify_checks, args.target)
+                check_results = verify_patch(base, workspace, verify_checks, args.target, patch=patch_path)
             except ChainError as exc:
                 attempt["error"] = str(exc)
                 log(f"route {route['name']} could not be verified: {exc}")
@@ -463,6 +492,8 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 attempt["error"] = f"verify failed: {detail}"
                 log(f"route {route['name']} rejected by verify: {detail}")
+                # Патч отклонён: не оставляем его в артефакте для publish.
+                patch_path.unlink(missing_ok=True)
                 continue
 
         usage = out_dir / f"usage-{route['name']}.json"
@@ -485,9 +516,34 @@ def main(argv: list[str] | None = None) -> int:
 
     meta["status"] = "failed"
     meta["error"] = "all routes failed"
+    patch_path.unlink(missing_ok=True)
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     log("all routes failed")
     return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Всегда оставлять meta.json, даже если упали до создания артефакта."""
+    try:
+        return _main(argv)
+    except Exception as exc:  # noqa: BLE001
+        parser = argparse.ArgumentParser(add_help=False)
+        parser.add_argument("--out", default="artifact")
+        try:
+            out_dir = Path(parser.parse_known_args(argv)[0].out).resolve()
+        except Exception:  # noqa: BLE001
+            out_dir = Path("artifact").resolve()
+        out_dir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "status": "failed",
+            "error": f"{type(exc).__name__}: {exc}",
+            "attempts": [],
+        }
+        (out_dir / "meta.json").write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        print(f"[agent] fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

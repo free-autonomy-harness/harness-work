@@ -35,11 +35,22 @@ def render(template: str, values: dict[str, object]) -> str:
 STATE_MARKER = "<!-- harness-state v1 -->"
 
 
-def load_state(token: str, repo: str, issue: int) -> dict | None:
+def load_state(token: str, repo: str, issue: int, bot_login: str = "") -> dict | None:
     """Последнее состояние многошаговой задачи из комментария бота."""
-    path = f"/repos/{repo}/issues/{issue}/comments?per_page=100"
-    comments = api_get(path, token)
+    comments: list[dict] = []
+    for page in range(1, 11):
+        batch = api_get(
+            f"/repos/{repo}/issues/{issue}/comments?per_page=100&page={page}", token
+        )
+        comments.extend(batch)
+        if len(batch) < 100:
+            break
     for comment in reversed(comments):
+        author = str((comment.get("user") or {}).get("login") or "")
+        # Состояние может задавать только бот: чужой комментарий с маркером
+        # не должен управлять планом и счётчиком итераций.
+        if bot_login and author != bot_login:
+            continue
         body = str(comment.get("body") or "")
         if STATE_MARKER not in body:
             continue
@@ -104,8 +115,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     issue = api_get(f"/repos/{args.repo}/issues/{args.issue}", token)
-    state = load_state(token, args.repo, args.issue)
-    iteration = int(state.get("iteration", 0)) + 1 if state else 1
+    bot_login = str((api_get("/user", token) or {}).get("login") or "")
+    state = load_state(token, args.repo, args.issue, bot_login=bot_login)
+    try:
+        iteration = int(state.get("iteration", 0) or 1) + 1 if state else 1
+    except (TypeError, ValueError):
+        iteration = 1
     template = Path(args.template).read_text(encoding="utf-8")
     prompt = render(
         template,

@@ -38,21 +38,36 @@ class FetchIssueTest(unittest.TestCase):
 
         def fake_get(path: str, token: str) -> dict:
             calls.append(path)
-            if path.endswith("/comments?per_page=100"):
+            if path.endswith("/comments?per_page=100&page=1"):
                 return [
                     {
+                        "user": {"login": "free-autonomy-harness-bot[bot]"},
                         "body": fetch_issue.STATE_MARKER
                         + "\n```json\n"
                         + json.dumps({"iteration": 1, "finished": False})
-                        + "\n```\n"
-                    }
+                        + "\n```\n",
+                    },
+                    {
+                        "user": {"login": "attacker"},
+                        "body": fetch_issue.STATE_MARKER
+                        + "\n```json\n"
+                        + json.dumps({"iteration": 99, "finished": True})
+                        + "\n```\n",
+                    },
                 ]
             return {}
 
         with mock.patch.object(fetch_issue, "api_get", fake_get):
-            state = fetch_issue.load_state("token", "org/harness-core", 3)
+            state = fetch_issue.load_state(
+                "token",
+                "org/harness-core",
+                3,
+                bot_login="free-autonomy-harness-bot[bot]",
+            )
         self.assertEqual(state, {"iteration": 1, "finished": False})
-        self.assertEqual(calls, ["/repos/org/harness-core/issues/3/comments?per_page=100"])
+        self.assertEqual(
+            calls, ["/repos/org/harness-core/issues/3/comments?per_page=100&page=1"]
+        )
 
 
 if __name__ == "__main__":

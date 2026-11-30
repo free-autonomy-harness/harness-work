@@ -152,3 +152,25 @@ jobs:
           path: out/
           if-no-files-found: warn
           retention-days: 7
+
+      - name: Job summary
+        if: always()
+        run: |
+          {
+            echo "## work / agent"
+            python3 - <<'PY'
+            import json
+            from pathlib import Path
+            path = Path("out/meta.json")
+            if path.exists():
+                meta = json.loads(path.read_text(encoding="utf-8"))
+                print(f"- status: {meta.get('status')}")
+                print(f"- route: {meta.get('route')}")
+                print(f"- model: {meta.get('model')}")
+                print(f"- attempts: {len(meta.get('attempts') or [])}")
+                if meta.get("error"):
+                    print(f"- error: {str(meta['error'])[:200]}")
+            else:
+                print("- meta.json missing")
+            PY
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -61,25 +61,34 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     results_dir = Path(args.results_dir)
-    files = sorted(results_dir.glob("result-*.json"))
-    if not files:
-        print("error: no smoke results found", file=sys.stderr)
-        return 1
-
+    expected = [
+        str(route.get("name"))
+        for route in json.loads(
+            Path(__file__).with_name("model_chain.json").read_text(encoding="utf-8")
+        )
+    ]
     disabled: list[str] = []
-    for path in files:
+    for route in expected:
+        path = results_dir / f"result-{route}.json"
+        if not path.exists():
+            disabled.append(route)
+            print(f"[gate] disabled: {route}: smoke result missing")
+            continue
         data = json.loads(path.read_text(encoding="utf-8"))
-        route = str(data.get("route") or path.stem.removeprefix("result-"))
         if data.get("exit") != 0:
             disabled.append(route)
             print(f"[gate] disabled: {route}: {str(data.get('error'))[:200]}")
         else:
             print(f"[gate] ok: {route}")
 
+    all_disabled = bool(expected) and len(disabled) == len(expected)
+    if all_disabled:
+        print("error: all routes are disabled by smoke gate", file=sys.stderr)
+
     value = ",".join(disabled) if disabled else "none"
     set_variable(repo, token, value)
     print(f"[gate] {VAR_NAME}={value}")
-    return 0
+    return 1 if all_disabled else 0
 
 
 if __name__ == "__main__":
