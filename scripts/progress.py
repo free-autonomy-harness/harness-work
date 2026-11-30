@@ -68,6 +68,24 @@ def render(progress: dict[str, Any]) -> str:
             f"- {icons.get(state, '⏳')} **{title}**: {state}"
             + (f" — {detail}" if detail else "")
         )
+    previous = progress.get("previous_run") or {}
+    archived = [
+        (key, previous.get(key) or {})
+        for key in STAGES
+        if str((previous.get(key) or {}).get("state") or "pending") != "pending"
+    ]
+    if archived:
+        lines += ["", "<details><summary>Предыдущий прогон (архив)</summary>", ""]
+        for key, item in archived:
+            state = str(item.get("state") or "pending")
+            detail = str(item.get("detail") or "")[:120]
+            url = str(item.get("url") or "")
+            title = f"[{labels[key]}]({url})" if url else labels[key]
+            lines.append(
+                f"- {icons.get(state, '⏳')} **{title}**: {state}"
+                + (f" — {detail}" if detail else "")
+            )
+        lines += ["", "</details>"]
     return (
         "\n".join(lines) + "\n\n" + MARKER + "\n```json\n"
         + json.dumps(progress, indent=2, ensure_ascii=False) + "\n```\n"

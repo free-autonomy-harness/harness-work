@@ -139,6 +139,8 @@ def main() -> int:
         print(f"error: cannot determine target/issue from run {run_id}", file=sys.stderr)
         return 1
 
+    # Ссылка именно на агента, а не на сам workflow_run notify.
+    agent_url = str(run.get("html_url") or "")
     conclusion = str(run.get("conclusion") or "")
     failed = conclusion != "success" or (meta is not None and meta.get("status") != "success")
     if failed:
@@ -163,7 +165,7 @@ def main() -> int:
             token,
             {"labels": ["harness:failed"]},
         )
-        update_progress(token, core_repo, issue, "agent", "failed", detail[:300])
+        update_progress(token, core_repo, issue, "agent", "failed", detail[:300], url=agent_url)
         print(f"agent failed, publish skipped: {detail}")
         return 0
 
@@ -176,9 +178,12 @@ def main() -> int:
         "agent",
         "done",
         f"route={route}, model={model}, attempts={len((meta or {}).get('attempts') or [])}",
+        url=agent_url,
     )
-    update_progress(token, core_repo, issue, "patch", "done", "патч собран")
-    update_progress(token, core_repo, issue, "verify", "running", "guard и verify target")
+    update_progress(token, core_repo, issue, "patch", "done", "патч собран", url=agent_url)
+    update_progress(
+        token, core_repo, issue, "verify", "running", "guard и verify target", url=agent_url
+    )
 
     ref = (api("GET", f"/repos/{core_repo}", token) or {}).get("default_branch", "main")
     api(
