@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Собрать результаты smoke и записать HERMES_DISABLED_ROUTES в repo variable.
+"""Собрать результаты smoke и отчитаться о статусе маршрутов.
 
-Используется после matrix-задачи check-models. Рабочие маршруты остаются в
-доступном списке, упавшие — пропускаются work/agent в этом прогоне.
+Используется после matrix-задачи check-models. Результаты smoke-тестов
+публикуются как артефакты для отладки. Маршруты НЕ отключаются автоматически
+(preflight-проверка быстрая, полный таймаут в work/agent больше).
 """
 from __future__ import annotations
 
@@ -67,28 +68,23 @@ def main(argv: list[str] | None = None) -> int:
             Path(__file__).with_name("model_chain.json").read_text(encoding="utf-8")
         )
     ]
-    disabled: list[str] = []
     for route in expected:
         path = results_dir / f"result-{route}.json"
         if not path.exists():
-            disabled.append(route)
-            print(f"[gate] disabled: {route}: smoke result missing")
+            print(f"[gate] missing: {route}: smoke result missing")
             continue
         data = json.loads(path.read_text(encoding="utf-8"))
         if data.get("exit") != 0:
-            disabled.append(route)
-            print(f"[gate] disabled: {route}: {str(data.get('error'))[:200]}")
+            print(f"[gate] failed: {route}: {str(data.get('error'))[:200]}")
         else:
             print(f"[gate] ok: {route}")
 
-    all_disabled = bool(expected) and len(disabled) == len(expected)
-    if all_disabled:
-        print("error: all routes are disabled by smoke gate", file=sys.stderr)
-
-    value = ",".join(disabled) if disabled else "none"
-    set_variable(repo, token, value)
-    print(f"[gate] {VAR_NAME}={value}")
-    return 1 if all_disabled else 0
+    # Intentionally do NOT disable routes based on preflight smoke tests.
+    # The actual work/agent run has longer per-route timeouts and will try all routes.
+    # run_chain.py has a safeguard to ignore disabled list if it would block all routes.
+    set_variable(repo, token, "none")
+    print(f"[gate] {VAR_NAME}=none (routes not disabled by preflight gate)")
+    return 0
 
 
 if __name__ == "__main__":

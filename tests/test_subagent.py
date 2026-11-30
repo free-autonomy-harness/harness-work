@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""Tests for harness subagent protocol."""
+from __future__ import annotations
+
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+
+from scripts.subagent_protocol import (  # noqa: E402
+    SubagentRequest,
+    SubagentResponse,
+    validate_request,
+    validate_response,
+    write_request,
+    read_request,
+    write_response,
+    read_response,
+    clear_request,
+    clear_response,
+    SUBAGENT_HELPER_PY,
+)
+
+
+class SubagentProtocolTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.workspace = Path(self.tmp.name)
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_request_creation(self) -> None:
+        req = SubagentRequest.create("explore", "Find all .tsx files", "Refactoring task")
+        self.assertTrue(req.id.startswith("req-"))
+        self.assertEqual(req.type, "explore")
+        self.assertEqual(req.task, "Find all .tsx files")
+        self.assertEqual(req.context, "Refactoring task")
+        self.assertEqual(req.timeout_seconds, 120)
+
+    def test_request_to_json(self) -> None:
+        req = SubagentRequest.create("general", "Fix bug", "")
+        data = json.loads(req.to_json())
+        self.assertEqual(data["type"], "general")
+        self.assertEqual(data["task"], "Fix bug")
+        self.assertEqual(data["context"], "")
+        self.assertEqual(data["timeout_seconds"], 120)
+
+    def test_response_creation(self) -> None:
+        resp = SubagentResponse(id="req-abc123", status="completed", result="Done")
+        self.assertEqual(resp.id, "req-abc123")
+        self.assertEqual(resp.status, "completed")
+        self.assertEqual(resp.result, "Done")
+        self.assertIsNone(resp.error)
+
+    def test_response_failed(self) -> None:
+        resp = SubagentResponse(id="req-abc123", status="failed", error="Timeout")
+        self.assertEqual(resp.status, "failed")
+        self.assertEqual(resp.error, "Timeout")
+
+    def test_response_to_json(self) -> None:
+        resp = SubagentResponse(id="req-abc123", status="completed", result="OK")
+        data = json.loads(resp.to_json())
+        self.assertEqual(data["status"], "completed")
+        self.assertEqual(data["result"], "OK")
+
+    def test_validate_request_valid(self) -> None:
+        req = SubagentRequest.create("explore", "task", "context")
+        validate_request(json.loads(req.to_json()))
+
+    def test_validate_request_missing_field(self) -> None:
+        with self.assertRaises(ValueError) as cm:
+            validate_request({"id": "req-1", "type": "explore"})
+        self.assertIn("Missing required field: task", str(cm.exception))
+
+    def test_validate_request_invalid_type(self) -> None:
+        with self.assertRaises(ValueError) as cm:
+            validate_request({"id": "req-1", "type": "invalid", "task": "test"})
+        self.assertIn("Invalid type", str(cm.exception))
+
+    def test_validate_request_invalid_timeout(self) -> None:
+        with self.assertRaises(ValueError) as cm:
+            validate_request({"id": "req-1", "type": "explore", "task": "test", "timeout_seconds": -1})
+        self.assertIn("Field 'timeout_seconds' must be positive int", str(cm.exception))
+
+    def test_validate_response_valid(self) -> None:
+        resp = SubagentResponse(id="req-1", status="completed", result="OK")
+        validate_response(json.loads(resp.to_json()))
+
+    def test_validate_response_missing_field(self) -> None:
+        with self.assertRaises(ValueError) as cm:
+            validate_response({"id": "req-1"})
+        self.assertIn("Missing required field: status", str(cm.exception))
+
+    def test_validate_response_invalid_status(self) -> None:
+        with self.assertRaises(ValueError) as cm:
+            validate_response({"id": "req-1", "status": "invalid"})
+        self.assertIn("Invalid status", str(cm.exception))
+
+    def test_write_read_request(self) -> None:
+        req = SubagentRequest.create("explore", "Find files", "Context")
+        write_request(self.workspace, req)
+
+        read = read_request(self.workspace)
+        self.assertIsNotNone(read)
+        self.assertEqual(read.id, req.id)
+        self.assertEqual(read.type, req.type)
+        self.assertEqual(read.task, req.task)
+        self.assertEqual(read.context, req.context)
+
+    def test_read_request_none_when_missing(self) -> None:
+        read = read_request(self.workspace)
+        self.assertIsNone(read)
+
+    def test_clear_request(self) -> None:
+        req = SubagentRequest.create("explore", "Find files", "Context")
+        write_request(self.workspace, req)
+        clear_request(self.workspace)
+        read = read_request(self.workspace)
+        self.assertIsNone(read)
+
+    def test_write_read_response(self) -> None:
+        resp = SubagentResponse(id="req-1", status="completed", result="Done")
+        write_response(self.workspace, resp)
+
+        read = read_response(self.workspace)
+        self.assertIsNotNone(read)
+        self.assertEqual(read.id, resp.id)
+        self.assertEqual(read.status, resp.status)
+        self.assertEqual(read.result, resp.result)
+
+    def test_clear_response(self) -> None:
+        resp = SubagentResponse(id="req-1", status="completed", result="Done")
+        write_response(self.workspace, resp)
+        clear_response(self.workspace)
+        read = read_response(self.workspace)
+        self.assertIsNone(read)
+
+    def test_helper_py_present(self) -> None:
+        self.assertIn("call_subagent", SUBAGENT_HELPER_PY)
+        self.assertIn("HARNESS_WORKSPACE", SUBAGENT_HELPER_PY)
+        self.assertIn("harness-subagent-request.json", SUBAGENT_HELPER_PY)
+        self.assertIn("harness-subagent-response.json", SUBAGENT_HELPER_PY)
+
+
+if __name__ == "__main__":
+    unittest.main()

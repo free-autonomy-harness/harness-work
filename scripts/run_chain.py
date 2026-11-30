@@ -463,10 +463,14 @@ def _main(argv: list[str] | None = None) -> int:
     }
 
     disabled = {name.strip() for name in args.disabled_routes.split(",") if name.strip() not in ("", "none")}
-    for route in chain:
-        if route["name"] in disabled:
-            log(f"skip disabled route {route['name']} (from smoke gate)")
-            continue
+    available_routes = [r for r in chain if r["name"] not in disabled]
+    if not available_routes:
+        log("WARNING: all routes disabled by smoke gate, ignoring disabled list and trying all routes")
+        available_routes = chain
+        disabled = set()
+    elif len(available_routes) < len(chain):
+        log(f"WARNING: {len(chain) - len(available_routes)} route(s) disabled by smoke gate: {', '.join(disabled)}")
+    for route in available_routes:
         log(f"try {route['name']} ({route['provider']}/{route['model']})")
         try:
             attempt = run_route(

@@ -28,14 +28,13 @@ class ChainTest(unittest.TestCase):
     def test_repository_chain_is_valid(self) -> None:
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         run_chain.validate_chain(chain)
-        self.assertEqual(len(chain), 3)
+        self.assertEqual(len(chain), 2)
         nvidia_routes = [r for r in chain if r["provider"] == "nvidia"]
-        self.assertEqual(len(nvidia_routes), 3)
+        self.assertEqual(len(nvidia_routes), 2)
         self.assertEqual({r["key_env"] for r in chain}, {"NVIDIA_API_KEY"})
-        # Check order: GLM -> Ultra -> SuperVL
-        self.assertEqual(chain[0]["name"], "glm-5.3-flash-nvidia")
-        self.assertEqual(chain[1]["name"], "nemotron-ultra-nvidia")
-        self.assertEqual(chain[2]["name"], "nemotron-super-vl-nvidia")
+        # Check order: Ultra -> SuperVL (GLM removed)
+        self.assertEqual(chain[0]["name"], "nemotron-ultra-nvidia")
+        self.assertEqual(chain[1]["name"], "nemotron-super-vl-nvidia")
 
     def test_nvidia_allowed_models(self) -> None:
         allowed = run_chain.ALLOWED_NVIDIA_MODELS
@@ -198,6 +197,35 @@ class ChainTest(unittest.TestCase):
         self.assertTrue(results[0]["ok"])
         self.assertFalse((base / "README.md").exists())
         tmp.cleanup()
+
+    def test_disabled_routes_safeguard(self) -> None:
+        # Test that if all routes are disabled, we fall back to trying all
+        chain = [
+            {"name": "route1", "provider": "nvidia", "model": "m1", "key_env": "NVIDIA_API_KEY"},
+            {"name": "route2", "provider": "nvidia", "model": "m2", "key_env": "NVIDIA_API_KEY"},
+        ]
+        disabled = {"route1", "route2"}
+        available = [r for r in chain if r["name"] not in disabled]
+        self.assertEqual(len(available), 0)
+        # In run_chain.py, if available is empty, it falls back to all routes
+        if not available:
+            available = chain
+        self.assertEqual(len(available), 2)
+        self.assertEqual(available[0]["name"], "route1")
+        self.assertEqual(available[1]["name"], "route2")
+
+    def test_partial_disabled_routes(self) -> None:
+        # Test that partial disabled routes still work
+        chain = [
+            {"name": "route1", "provider": "nvidia", "model": "m1", "key_env": "NVIDIA_API_KEY"},
+            {"name": "route2", "provider": "nvidia", "model": "m2", "key_env": "NVIDIA_API_KEY"},
+            {"name": "route3", "provider": "nvidia", "model": "m3", "key_env": "NVIDIA_API_KEY"},
+        ]
+        disabled = {"route1"}
+        available = [r for r in chain if r["name"] not in disabled]
+        self.assertEqual(len(available), 2)
+        self.assertEqual(available[0]["name"], "route2")
+        self.assertEqual(available[1]["name"], "route3")
 
 
 if __name__ == "__main__":

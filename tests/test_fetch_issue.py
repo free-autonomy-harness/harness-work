@@ -16,8 +16,8 @@ class FetchIssueTest(unittest.TestCase):
     def test_known_models_uses_exact_chain_ids(self) -> None:
         text = fetch_issue.known_models()
         self.assertIn("nvidia/nemotron-3-ultra-550b-a55b", text)
-        self.assertIn("z-ai/glm-5.3-flash", text)
-        self.assertIn("nemotron-super-vl-nvidia", text)
+        self.assertNotIn("z-ai/glm-5.3-flash", text)  # GLM removed
+        self.assertIn("nvidia/nemotron-3.5-super-vl-120b-a12b", text)
 
     def test_verify_checks_renders_commands(self) -> None:
         text = fetch_issue.verify_checks(

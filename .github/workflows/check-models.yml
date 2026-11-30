@@ -28,8 +28,10 @@ jobs:
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
         run: |
           set +e
+          # Use --preflight for quick availability check (10 min) instead of full route timeout (20-40 min)
           python3 scripts/smoke_model.py --route "${{ matrix.route }}" \
-            --timeout "${{ vars.HERMES_SMOKE_TIMEOUT_SECONDS || '2700' }}" \
+            --preflight \
+            --timeout "${{ vars.HERMES_SMOKE_TIMEOUT_SECONDS || '600' }}" \
             --json-out "result-${{ matrix.route }}.json"
           rc=$?
           set -e
