@@ -12,6 +12,8 @@ jobs:
   notify:
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    env:
+      HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -42,6 +44,7 @@ jobs:
           repositories: ${{ steps.core.outputs.name }}
           permission-actions: write
           permission-issues: write
+          permission-contents: read
 
       - name: Dispatch core/publish
         env:

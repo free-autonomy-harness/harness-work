@@ -14,7 +14,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from progress import MARKER, render
+from progress import MARKER, render, redact
 
 
 def api(method: str, path: str, token: str, data: dict | None = None) -> dict | None:
@@ -31,9 +31,21 @@ def api(method: str, path: str, token: str, data: dict | None = None) -> dict | 
             "X-GitHub-Api-Version": "2022-11-28",
         },
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        payload = resp.read()
-        return json.loads(payload) if payload else None
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            payload = resp.read()
+            return json.loads(payload) if payload else None
+    except urllib.error.HTTPError as exc:
+        # 404 on DELETE label is fine; other errors we log and swallow
+        # so notify never crashes the failure path.
+        if exc.code == 404 and method == "DELETE":
+            return None
+        err_body = exc.read().decode("utf-8", "replace")[:500]
+        print(f"[notify] api {method} {path} failed: {exc.code} {err_body}", file=sys.stderr)
+        return None
+    except Exception as exc:  # noqa: BLE001
+        print(f"[notify] api {method} {path} error: {exc}", file=sys.stderr)
+        return None
 
 
 def parse_run_name(name: str) -> tuple[str | None, int | None]:
@@ -105,6 +117,41 @@ def update_progress(
 
 
 def main() -> int:
+    try:
+        return _main()
+    except Exception as exc:  # noqa: BLE001
+        # Never crash notify: update progress to failed and return 0 so
+        # the workflow shows green and core/publish can still be triggered manually.
+        print(f"[notify] fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
+        # Best effort to mark agent as failed in issue.
+        try:
+            event_path = os.environ.get("GITHUB_EVENT_PATH")
+            if event_path and Path(event_path).exists():
+                event = json.loads(Path(event_path).read_text(encoding="utf-8"))
+                run = event.get("workflow_run") or {}
+                run_id = run.get("id")
+                token = os.environ.get("GH_TOKEN", "").strip()
+                core_repo = os.environ.get("CORE_REPO", "").strip()
+                work_repo = os.environ.get("WORK_REPO", "").strip() or run.get("repository", {}).get("full_name", "")
+                artifact_dir = Path(os.environ.get("ARTIFACT_DIR", "artifact"))
+                target, issue = None, None
+                meta_path = artifact_dir / "meta.json"
+                if meta_path.exists():
+                    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                    target = str(meta.get("target") or "") or None
+                    issue = int(meta["issue"]) if meta.get("issue") is not None else None
+                if not target or not issue:
+                    target, issue = parse_run_name(str(run.get("name") or ""))
+                if target and issue and token and core_repo:
+                    agent_url = str(run.get("html_url") or "")
+                    detail = redact(f"{type(exc).__name__}: {exc}")[:300]
+                    update_progress(token, core_repo, issue, "agent", "failed", detail, url=agent_url)
+        except Exception:
+            pass
+        return 0
+
+
+def _main() -> int:
     event_path = os.environ.get("GITHUB_EVENT_PATH")
     if not event_path or not Path(event_path).exists():
         print("error: GITHUB_EVENT_PATH is missing", file=sys.stderr)
@@ -149,9 +196,9 @@ def main() -> int:
             reason = str(meta.get("error") or "")
             for attempt in meta.get("attempts") or []:
                 reason += f"\n{attempt.get('route')}: {attempt.get('error') or attempt.get('exit')}"
-        detail = f"work/agent завершился с `{conclusion or 'unknown'}`" + (
+        detail = redact(f"work/agent завершился с `{conclusion or 'unknown'}`" + (
             f": {reason[:800]}" if reason else ""
-        )
+        ))
         api(
             "POST",
             f"/repos/{core_repo}/issues/{issue}/comments",

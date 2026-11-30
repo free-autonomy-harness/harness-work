@@ -71,6 +71,20 @@ def validate_chain(chain: list[dict[str, Any]]) -> None:
                 raise ChainError(f"{name}: NVIDIA model not allowed: {model}. Allowed: {sorted(ALLOWED_NVIDIA_MODELS)}")
             if key_env != "NVIDIA_API_KEY":
                 raise ChainError(f"{name}: nvidia route must use NVIDIA_API_KEY")
+            # Optional subagent config
+            subagent = route.get("subagent")
+            if subagent is not None:
+                if not isinstance(subagent, dict):
+                    raise ChainError(f"{name}: subagent must be an object")
+                enabled = subagent.get("enabled")
+                if enabled is not None and not isinstance(enabled, bool):
+                    raise ChainError(f"{name}: subagent.enabled must be boolean")
+                sub_model = subagent.get("model")
+                if sub_model is not None:
+                    if not isinstance(sub_model, str):
+                        raise ChainError(f"{name}: subagent.model must be string")
+                    if sub_model not in ALLOWED_NVIDIA_MODELS:
+                        raise ChainError(f"{name}: subagent model not allowed: {sub_model}. Allowed: {sorted(ALLOWED_NVIDIA_MODELS)}")
         else:
             raise ChainError(f"{name}: unsupported provider {provider}")
 
@@ -295,6 +309,9 @@ def docker_command(
         # в рабочем дереве, из которого собирается патч.
         "-e",
         f"HERMES_WRITE_SAFE_ROOT=/workspace{os.pathsep}/opt/data",
+        # Subagent protocol: tell Hermes the workspace path for request/response files
+        "-e",
+        f"HARNESS_WORKSPACE=/workspace",
         "--env-file",
         str(env_file),
         "-v",
@@ -331,7 +348,10 @@ def run_route(
     timeout = int(route.get("timeout_seconds") or timeout)
     reset_workspace(base, workspace)
     env_values = route_environment(route)
-    env_file = out_dir / f"env-{route['name']}.tmp"
+    # Write env file to RUNNER_TEMP (not out/) so secrets never land in the
+    # uploaded harness-output artifact (gitleaks only scans workspace).
+    runner_temp = Path(os.environ.get("RUNNER_TEMP", "/tmp"))
+    env_file = runner_temp / f"harness-env-{route['name']}-{uuid.uuid4().hex[:8]}.tmp"
     env_file.write_text("".join(f"{k}={v}\n" for k, v in env_values.items()), encoding="utf-8")
     env_file.chmod(0o600)
     container_name = f"harness-{uuid.uuid4().hex[:12]}"

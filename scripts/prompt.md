@@ -61,6 +61,95 @@ Iteration: {{ITERATION}} / 7
 - Один патч = одна задача. Не делай несвязанных изменений.
 - Когда закончил, кратко перечисли изменённые файлы и как проверял.
 
+## Harness subagents (опционально, ускоряет работу)
+
+Ты можешь делегировать подзадачи **harness-сабагентам** — они выполняются
+на той же модели (Nemotron 3 Ultra) снаружи контейнера и имеют доступ
+к файловой системе репозитория. Используй их для:
+- Поиска файлов/символов по паттернам (`explore`)
+- Анализа кода, рефакторинга, написания тестов (`general`)
+- Проверки реализации перед коммитом
+- Любых задач, которые можно параллелить
+
+### Протокол вызова
+
+1. **Напиши запрос** в файл `/workspace/harness-subagent-request.json`:
+```json
+{
+  "id": "req-001",
+  "type": "explore|general",
+  "task": "Что сделать (конкретно)",
+  "context": "Дополнительный контекст (опционально)",
+  "timeout_seconds": 120
+}
+```
+- `type`: `explore` — быстрый поиск/анализ кодовой базы; `general` — сложные многошаговые задачи.
+- `task`: Чёткая инструкция, что должен вернуть сабагент.
+- `context`: Любая полезная информация (файлы, ошибки, план).
+- `id`: Любая уникальная строка (например, `req-001`, `req-002`...).
+
+2. **Подожди ответа** — опрашивай `/workspace/harness-subagent-response.json` (polling каждые 0.5с).
+   Ответ придёт с тем же `id`:
+```json
+{
+  "id": "req-001",
+  "status": "completed|failed",
+  "result": "Текст результата сабагента",
+  "error": null
+}
+```
+
+3. **Удали файл ответа** после чтения (сабагент не увидит старый ответ).
+
+### Пример (псевдокод)
+
+```python
+import json, time, uuid
+from pathlib import Path
+
+WS = Path("/workspace")
+REQ = WS / "harness-subagent-request.json"
+RES = WS / "harness-subagent-response.json"
+
+def call_subagent(type_: str, task: str, context: str = "", timeout: int = 120) -> dict:
+    req_id = f"req-{uuid.uuid4().hex[:8]}"
+    REQ.write_text(json.dumps({
+        "id": req_id, "type": type_, "task": task,
+        "context": context, "timeout_seconds": timeout
+    }))
+    for _ in range(timeout * 2):  # 0.5s polling
+        if RES.exists():
+            resp = json.loads(RES.read_text())
+            RES.unlink()
+            return resp
+        time.sleep(0.5)
+    return {"id": req_id, "status": "failed", "error": "timeout"}
+
+# Использование:
+# files = call_subagent("explore", "Find all React components in src/", "Refactoring ChatWindow")
+# analysis = call_subagent("general", "Review ChatWindow.tsx for bugs", "Check streaming logic")
+```
+
+### Когда использовать
+
+| Ситуация | Тип | Пример task |
+|----------|-----|-------------|
+| Найти файлы/импорты/использование символа | `explore` | "Find all imports of `streamAssistant` in workspace" |
+| Проанализировать архитектуру/паттерны | `explore` | "List all React components and their props in src/components/" |
+| Рефакторинг/написание кода/исправление багов | `general` | "Fix the stale closure bug in ChatWindow.tsx line 45" |
+| Написать/проверить тесты | `general` | "Write unit tests for the new proxy config in vite.config.ts" |
+| Проверить соответствие требованиям | `general` | "Verify all accessibility requirements are met in ChatWindow" |
+
+### Ограничения
+
+- Сабагент **не имеет доступа к терминалу контейнера** (не может запускать команды в `/workspace`).
+- Сабагент **видит файловую систему репозитория** (может читать любые файлы).
+- Максимальное время ответа: `timeout_seconds` (по умолчанию 120с).
+- Не спамь запросами — один за другим, жди ответа.
+- Если сабагент недоступен (нет NVIDIA_API_KEY), файл запроса просто не будет обработан — работай без них.
+
+---
+
 ## Harness state (обязательно)
 
 Создай (или обнови) в корне `/workspace` файл `harness-state.json` с JSON:
