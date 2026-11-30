@@ -46,7 +46,7 @@ def parse_run_name(name: str) -> tuple[str | None, int | None]:
 
 
 def update_progress(
-    token: str, repo: str, issue: int, stage: str, state: str, detail: str
+    token: str, repo: str, issue: int, stage: str, state: str, detail: str, url: str = ""
 ) -> None:
     try:
         bot = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or "free-autonomy-harness-bot[bot]"
@@ -84,7 +84,17 @@ def update_progress(
                     pass
             comment_id = int(comment["id"])
             break
-        progress[stage] = {"state": state, "detail": detail[:300]}
+        server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+        run_url = (
+            f"{server}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
+            if os.environ.get("GITHUB_REPOSITORY")
+            else ""
+        )
+        progress[stage] = {
+            "state": state,
+            "detail": detail[:300],
+            "url": url or run_url,
+        }
         rendered = render(progress)
         if comment_id is not None:
             api("PATCH", f"/repos/{repo}/issues/comments/{comment_id}", token, {"body": rendered})

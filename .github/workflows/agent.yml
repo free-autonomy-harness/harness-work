@@ -116,10 +116,12 @@ jobs:
           ISSUE: ${{ inputs.issue }}
           TARGET: ${{ inputs.target }}
           BASE_SHA: ${{ inputs.base_sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           python work/scripts/progress.py \
             --repo "$ISSUE_REPO" --issue "$ISSUE" \
             --stage agent --state running \
+            --url "$RUN_URL" \
             --detail "target=$TARGET base=${BASE_SHA:0:12}, запуск контейнера"
 
       - name: Run Hermes model chain

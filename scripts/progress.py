@@ -62,8 +62,10 @@ def render(progress: dict[str, Any]) -> str:
         item = progress.get(key) or {}
         state = str(item.get("state") or "pending")
         detail = str(item.get("detail") or "")
+        url = str(item.get("url") or "")
+        title = f"[{labels[key]}]({url})" if url else labels[key]
         lines.append(
-            f"- {icons.get(state, '⏳')} **{labels[key]}**: {state}"
+            f"- {icons.get(state, '⏳')} **{title}**: {state}"
             + (f" — {detail}" if detail else "")
         )
     return (
@@ -79,6 +81,7 @@ def main() -> int:
     parser.add_argument("--stage", required=True, choices=STAGES)
     parser.add_argument("--state", required=True, choices=["pending", "running", "done", "failed", "skipped"])
     parser.add_argument("--detail", default="")
+    parser.add_argument("--url", default="", help="ссылка на Actions/PR для этого этапа")
     args = parser.parse_args()
 
     token = os.environ.get("GH_TOKEN", "").strip()
@@ -124,7 +127,15 @@ def main() -> int:
         comment_id = int(comment["id"])
         break
 
-    progress[args.stage] = {"state": args.state, "detail": redact(args.detail)[:300]}
+    server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
+    url = args.url
+    if not url and args.stage in ("agent", "patch") and os.environ.get("GITHUB_REPOSITORY"):
+        url = f"{server}/{os.environ['GITHUB_REPOSITORY']}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
+    progress[args.stage] = {
+        "state": args.state,
+        "detail": redact(args.detail)[:300],
+        "url": url,
+    }
     body = render(progress)
     if comment_id is not None:
         api("PATCH", f"/repos/{args.repo}/issues/comments/{comment_id}", token, {"body": body})
