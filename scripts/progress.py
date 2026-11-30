@@ -11,6 +11,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from scripts.redact import redact
+
 MARKER = "<!-- harness-progress v1 -->"
 API = "https://api.github.com"
 STAGES = ["queued", "dispatch", "agent", "patch", "verify", "pr", "external", "merge", "done"]
@@ -33,15 +35,6 @@ def api(method: str, path: str, token: str, data: dict[str, Any] | None = None) 
     with urllib.request.urlopen(req, timeout=30) as resp:
         payload = resp.read()
         return json.loads(payload) if payload else None
-
-
-def redact(text: str) -> str:
-    result = text
-    for name, value in os.environ.items():
-        upper = name.upper()
-        if upper.endswith(("_TOKEN", "_KEY", "_SECRET", "_PRIVATE_KEY")) and value and len(value) >= 8:
-            result = result.replace(value, "***")
-    return result
 
 
 def render(progress: dict[str, Any]) -> str:

@@ -17,7 +17,8 @@ from typing import Any
 from progress import MARKER, render, redact
 
 
-def api(method: str, path: str, token: str, data: dict | None = None) -> dict | None:
+def api(method: str, path: str, token: str, data: dict | None = None, max_size: int = 1_000_000) -> dict | None:
+    """Call GitHub API with response size limit."""
     body = json.dumps(data).encode() if data is not None else None
     req = urllib.request.Request(
         f"https://api.github.com{path}",
@@ -33,7 +34,7 @@ def api(method: str, path: str, token: str, data: dict | None = None) -> dict | 
     )
     try:
         with urllib.request.urlopen(req, timeout=30) as resp:
-            payload = resp.read()
+            payload = resp.read(max_size)
             return json.loads(payload) if payload else None
     except urllib.error.HTTPError as exc:
         # 404 on DELETE label is fine; other errors we log and swallow
@@ -64,7 +65,8 @@ def update_progress(
         bot = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or "free-autonomy-harness-bot[bot]"
         comments: list[dict[str, Any]] = []
         page = 1
-        while True:
+        max_pages = 10  # Limit to 10 pages (1000 comments max)
+        while page <= max_pages:
             batch = api(
                 "GET",
                 f"/repos/{repo}/issues/{issue}/comments?per_page=100&page={page}",
