@@ -60,6 +60,33 @@ def load_state(token: str, repo: str, issue: int) -> dict | None:
     return None
 
 
+def known_models() -> str:
+    """Точные ID моделей, которые реально разрешены в model_chain.json."""
+    path = Path(__file__).with_name("model_chain.json")
+    data = json.loads(path.read_text(encoding="utf-8"))
+    lines = []
+    for route in data:
+        lines.append(
+            f"- `{route['model']}` (маршрут `{route['name']}`, провайдер {route['provider']})"
+        )
+    return "\n".join(lines)
+
+
+def verify_checks(raw: str) -> str:
+    """Команды, которые харнес реально выполнит до публикации патча."""
+    if not raw.strip():
+        return "(для этого target проверок в манифесте нет)"
+    try:
+        data = json.loads(raw)
+    except json.JSONDecodeError:
+        return "(не удалось прочитать список проверок)"
+    if not isinstance(data, list) or not data:
+        return "(для этого target проверок в манифесте нет)"
+    return "\n".join(
+        f"- `{item.get('name', 'check')}`: `{item.get('run', '')}`" for item in data if isinstance(item, dict)
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="owner/harness-core")
@@ -68,6 +95,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--base-sha", required=True)
     parser.add_argument("--template", required=True)
     parser.add_argument("--out-dir", required=True)
+    parser.add_argument("--verify-json", default="", help="JSON-список проверок target")
     args = parser.parse_args(argv)
 
     token = os.environ.get("GH_TOKEN", "").strip()
@@ -93,6 +121,8 @@ def main(argv: list[str] | None = None) -> int:
             ),
             "TITLE": issue.get("title", ""),
             "BODY": issue.get("body") or "",
+            "KNOWN_MODELS": known_models(),
+            "VERIFY_CHECKS": verify_checks(args.verify_json),
         },
     )
     out_dir = Path(args.out_dir)

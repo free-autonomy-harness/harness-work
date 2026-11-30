@@ -97,6 +97,7 @@ jobs:
           ISSUE: ${{ inputs.issue }}
           BASE_SHA: ${{ inputs.base_sha }}
           ISSUE_REPO: ${{ inputs.issue_repo }}
+          VERIFY_JSON: ${{ inputs.verify_json }}
         run: |
           mkdir -p out
           python work/scripts/fetch_issue.py \
@@ -105,7 +106,8 @@ jobs:
             --target "$TARGET" \
             --base-sha "$BASE_SHA" \
             --template work/scripts/prompt.md \
-            --out-dir out
+            --out-dir out \
+            --verify-json "$VERIFY_JSON"
 
       - name: Run Hermes model chain
         env:

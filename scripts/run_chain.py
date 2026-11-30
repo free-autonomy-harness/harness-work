@@ -25,6 +25,18 @@ NVIDIA_GLM53_FLASH = "z-ai/glm-5.3-flash"
 NVIDIA_ULTRA = "nvidia/nemotron-3-ultra-550b-a55b"
 NVIDIA_SUPER_VL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 
+# Сгенерированные каталоги не являются исходниками: не попадают ни в патч,
+# ни в verify-worktree (иначе проверки видят 17k файлов node_modules).
+RSYNC_EXCLUDES = [
+    "--exclude", ".git",
+    "--exclude", "node_modules/",
+    "--exclude", "dist/",
+    "--exclude", "build/",
+    "--exclude", "coverage/",
+    "--exclude", ".next/",
+    "--exclude", ".turbo/",
+]
+
 ALLOWED_NVIDIA_MODELS = {
     NVIDIA_GLM53_FLASH,
     NVIDIA_ULTRA,
@@ -96,7 +108,7 @@ def make_patch(base: Path, workspace: Path, out_patch: Path) -> tuple[Path, list
         if proc.returncode != 0:
             raise ChainError(f"git worktree add failed: {proc.stderr[-2000:]}")
         sync = subprocess.run(
-            ["rsync", "-a", "--delete", "--exclude", ".git", f"{workspace}/", f"{patchrepo}/"],
+            ["rsync", "-a", "--delete", *RSYNC_EXCLUDES, f"{workspace}/", f"{patchrepo}/"],
             text=True,
             capture_output=True,
         )
@@ -164,7 +176,7 @@ def verify_patch(
         if added.returncode != 0:
             raise ChainError(f"verify worktree add failed: {added.stderr[-2000:]}")
         synced = subprocess.run(
-            ["rsync", "-a", "--delete", "--exclude", ".git", f"{workspace}/", f"{worktree}/"],
+            ["rsync", "-a", "--delete", *RSYNC_EXCLUDES, f"{workspace}/", f"{worktree}/"],
             text=True,
             capture_output=True,
         )

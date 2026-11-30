@@ -5,7 +5,9 @@ Hermes worker: получает issue, запускает модель, отда
 - `scripts/run_agent.sh` / `run_chain.py` — Docker + model chain + fallback.
 - `scripts/model_chain.json` — три маршрута.
 - `scripts/make_patch.sh` — патч из workspace без `.git`.
-- `scripts/fetch_issue.py` — prompt только из title/body issue.
+- `scripts/fetch_issue.py` — prompt из title/body issue, последнего state,
+  точных ID моделей и команд verify; флаг `--verify-json` передаёт SECTION
+  проверок из манифеста в промпт.
 - `scripts/notify.py` — dispatch `core/publish`.
 - `scripts/smoke_model.py` — smoke одного маршрута.
 

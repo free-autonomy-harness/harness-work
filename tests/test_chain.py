@@ -89,11 +89,18 @@ class ChainTest(unittest.TestCase):
         self.assertFalse((workspace / ".git").exists())
         (workspace / "README.md").write_text("changed\n", encoding="utf-8")
         (workspace / "NEW.md").write_text("new\n", encoding="utf-8")
+        # Сгенерированные каталоги не должны попадать в патч.
+        (workspace / "node_modules" / "left-pad").mkdir(parents=True)
+        (workspace / "node_modules" / "left-pad" / "index.js").write_text("x\n", encoding="utf-8")
+        (workspace / "dist").mkdir()
+        (workspace / "dist" / "bundle.js").write_text("y\n", encoding="utf-8")
         patch = Path(tmp.name) / "patch.diff"
         path, files = run_chain.make_patch(base, workspace, patch)
         self.assertTrue(path.stat().st_size > 0)
         self.assertIn("README.md", files)
         self.assertIn("NEW.md", files)
+        self.assertNotIn("node_modules", " ".join(files))
+        self.assertNotIn("dist", " ".join(files))
         self.assertIn("README.md", patch.read_text(encoding="utf-8"))
         tmp.cleanup()
 
