@@ -33,9 +33,17 @@ fi
 # Cleanup function
 cleanup() {
     if [[ -n "${MONITOR_PID}" ]]; then
-        echo "[run_agent] Stopping subagent monitor (PID: ${MONITOR_PID})"
-        kill "${MONITOR_PID}" 2>/dev/null || true
-        wait "${MONITOR_PID}" 2>/dev/null || true
+        # Check if process exists before attempting to kill
+        if kill -0 "${MONITOR_PID}" 2>/dev/null; then
+            echo "[run_agent] Stopping subagent monitor (PID: ${MONITOR_PID})"
+            kill -TERM "${MONITOR_PID}" 2>/dev/null
+            sleep 1
+            if kill -0 "${MONITOR_PID}" 2>/dev/null; then
+                echo "[run_agent] Monitor still alive, sending SIGKILL"
+                kill -KILL "${MONITOR_PID}" 2>/dev/null
+            fi
+            wait "${MONITOR_PID}" 2>/dev/null
+        fi
     fi
 }
 trap cleanup EXIT INT TERM

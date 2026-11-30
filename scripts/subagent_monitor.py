@@ -54,7 +54,7 @@ class SubagentMonitor:
         self.running = False
 
     def _call_nvidia(self, prompt: str, system_prompt: str, timeout: int) -> str:
-        """Call NVIDIA chat completions API."""
+        """Call NVIDIA chat completions API with retry logic."""
         payload = {
             "model": self.model,
             "messages": [
@@ -65,7 +65,7 @@ class SubagentMonitor:
             "max_tokens": 8192,
             "stream": False,
         }
-        
+
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
             NVIDIA_API_URL,
@@ -77,10 +77,41 @@ class SubagentMonitor:
                 "Accept": "application/json",
             },
         )
-        
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            result = json.loads(resp.read().decode("utf-8"))
-            return result["choices"][0]["message"]["content"]
+
+        # Retry configuration: max 3 attempts, exponential backoff (1s, 2s, 4s)
+        max_attempts = 3
+        base_delay = 1.0
+        retryable_codes = {429, 500, 502, 503, 504}
+
+        for attempt in range(1, max_attempts + 1):
+            try:
+                with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    result = json.loads(resp.read().decode("utf-8"))
+                    return result["choices"][0]["message"]["content"]
+            except urllib.error.HTTPError as e:
+                err_body = e.read().decode("utf-8", "replace")[:2000]
+                if e.code in retryable_codes and attempt < max_attempts:
+                    delay = base_delay * (2 ** (attempt - 1))
+                    print(
+                        f"[subagent-monitor] NVIDIA API {e.code}, retry {attempt}/{max_attempts} in {delay:.0f}s: {err_body[:200]}",
+                        file=sys.stderr,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+            except (urllib.error.URLError, TimeoutError) as e:
+                if attempt < max_attempts:
+                    delay = base_delay * (2 ** (attempt - 1))
+                    print(
+                        f"[subagent-monitor] Network error: {e}, retry {attempt}/{max_attempts} in {delay:.0f}s",
+                        file=sys.stderr,
+                    )
+                    time.sleep(delay)
+                    continue
+                raise
+
+        # Should not reach here
+        raise RuntimeError("Unexpected retry loop exit")
 
     def _execute_subagent(self, request: SubagentRequest) -> SubagentResponse:
         """Execute a subagent request via NVIDIA API."""
@@ -99,25 +130,25 @@ class SubagentMonitor:
                 "debug, and verify. Be thorough but concise."
             ),
         }
-        
+
         system_prompt = system_prompts.get(request.type, system_prompts["general"])
-        
+
         # Build user prompt with context
         user_prompt = request.task
         if request.context:
             user_prompt = f"Context:\n{request.context}\n\nTask:\n{request.task}"
-        
+
         # Add workspace hint for explore
         if request.type == "explore":
             user_prompt += f"\n\nWorkspace root: {self.workspace}"
-        
+
         try:
             result_text = self._call_nvidia(
                 prompt=user_prompt,
                 system_prompt=system_prompt,
                 timeout=request.timeout_seconds,
             )
-            
+
             return SubagentResponse(
                 id=request.id,
                 status="completed",
@@ -142,18 +173,18 @@ class SubagentMonitor:
         request = read_request(self.workspace)
         if not request:
             return False
-        
+
         print(f"[subagent-monitor] Processing request {request.id} ({request.type}): {request.task[:80]}")
-        
+
         # Clear request file so Hermes knows we picked it up
         clear_request(self.workspace)
-        
+
         # Execute
         response = self._execute_subagent(request)
-        
+
         # Write response
         write_response(self.workspace, response)
-        
+
         status = "✓" if response.status == "completed" else "✗"
         print(f"[subagent-monitor] Request {request.id} {status}")
         return True
@@ -162,21 +193,21 @@ class SubagentMonitor:
         """Main loop."""
         self.running = True
         print(f"[subagent-monitor] Started, watching {self.workspace} (model: {self.model})")
-        
+
         def handle_signal(signum, frame):
             print(f"[subagent-monitor] Received signal {signum}, shutting down")
             self.running = False
-        
+
         signal.signal(signal.SIGTERM, handle_signal)
         signal.signal(signal.SIGINT, handle_signal)
-        
+
         while self.running:
             try:
                 self.run_once()
             except Exception as e:  # noqa: BLE001
                 print(f"[subagent-monitor] Error: {e}", file=sys.stderr)
             time.sleep(self.poll_interval)
-        
+
         print("[subagent-monitor] Stopped")
 
 
@@ -188,12 +219,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--poll-interval", type=float, default=0.5, help="Poll interval in seconds")
     parser.add_argument("--timeout", type=int, default=120, help="Default subagent timeout")
     args = parser.parse_args(argv)
-    
+
     workspace = Path(args.workspace).resolve()
     if not workspace.exists():
         print(f"Error: workspace {workspace} does not exist", file=sys.stderr)
         return 1
-    
+
     monitor = SubagentMonitor(
         workspace=workspace,
         api_key=args.api_key,
@@ -201,7 +232,7 @@ def main(argv: list[str] | None = None) -> int:
         poll_interval=args.poll_interval,
         default_timeout=args.timeout,
     )
-    
+
     try:
         monitor.run()
     except KeyboardInterrupt:
@@ -209,7 +240,7 @@ def main(argv: list[str] | None = None) -> int:
     except Exception as e:  # noqa: BLE001
         print(f"[subagent-monitor] Fatal: {e}", file=sys.stderr)
         return 1
-    
+
     return 0
 
 
