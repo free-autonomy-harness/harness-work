@@ -23,7 +23,8 @@ if [[ -n "${NVIDIA_API_KEY:-}" ]]; then
         --api-key "${NVIDIA_API_KEY}" \
         --model "${HERMES_SUBAGENT_MODEL:-nvidia/nemotron-3-ultra-550b-a55b}" \
         --poll-interval 0.5 \
-        --timeout 120 &
+        --timeout 120 \
+        --stats-file "${OUT}/subagents.json" &
     MONITOR_PID=$!
     echo "[run_agent] Subagent monitor started (PID: ${MONITOR_PID})"
 else

@@ -47,6 +47,7 @@ class SubagentMonitor:
         model: str = DEFAULT_MODEL,
         poll_interval: float = 0.5,
         default_timeout: int = 120,
+        stats_file: Path | None = None,
     ):
         self.workspace = workspace.resolve()
         self.api_key = api_key
@@ -54,6 +55,28 @@ class SubagentMonitor:
         self.poll_interval = poll_interval
         self.default_timeout = default_timeout
         self.running = False
+        # Счётчик вызовов за итерацию. Уходит в артефакт, оттуда — в
+        # отчёт-комментарий issue. Никаких текстов задач/секретов не пишем.
+        self.stats_file = stats_file
+        self.stats: dict[str, Any] = {
+            "calls": 0,
+            "failed": 0,
+            "by_type": {},
+            "requests": [],
+        }
+        self._write_stats()
+
+    def _write_stats(self) -> None:
+        if self.stats_file is None:
+            return
+        try:
+            self.stats_file.parent.mkdir(parents=True, exist_ok=True)
+            self.stats_file.write_text(
+                json.dumps(self.stats, indent=2, ensure_ascii=False) + "\n",
+                encoding="utf-8",
+            )
+        except OSError as exc:
+            print(f"[subagent-monitor] cannot write stats: {exc}", file=sys.stderr)
 
     def _call_nvidia(self, prompt: str, system_prompt: str, timeout: int) -> str:
         """Call NVIDIA chat completions API with retry logic."""
@@ -177,6 +200,7 @@ class SubagentMonitor:
             return False
 
         print(f"[subagent-monitor] Processing request {request.id} ({request.type}): {request.task[:80]}")
+        started = time.monotonic()
 
         # Clear request file so Hermes knows we picked it up
         clear_request(self.workspace)
@@ -186,6 +210,22 @@ class SubagentMonitor:
 
         # Write response
         write_response(self.workspace, response)
+
+        kind = str(request.type)
+        self.stats["calls"] += 1
+        if response.status != "completed":
+            self.stats["failed"] += 1
+        by_type = self.stats["by_type"]
+        by_type[kind] = int(by_type.get(kind, 0)) + 1
+        self.stats["requests"].append(
+            {
+                "id": request.id,
+                "type": kind,
+                "status": response.status,
+                "duration_s": round(time.monotonic() - started, 2),
+            }
+        )
+        self._write_stats()
 
         status = "✓" if response.status == "completed" else "✗"
         print(f"[subagent-monitor] Request {request.id} {status}")
@@ -220,6 +260,11 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=DEFAULT_MODEL, help="NVIDIA model to use")
     parser.add_argument("--poll-interval", type=float, default=0.5, help="Poll interval in seconds")
     parser.add_argument("--timeout", type=int, default=120, help="Default subagent timeout")
+    parser.add_argument(
+        "--stats-file",
+        default="",
+        help="куда писать счётчик вызовов (попадает в артефакт и отчёт issue)",
+    )
     args = parser.parse_args(argv)
 
     workspace = Path(args.workspace).resolve()
@@ -233,6 +278,7 @@ def main(argv: list[str] | None = None) -> int:
         model=args.model,
         poll_interval=args.poll_interval,
         default_timeout=args.timeout,
+        stats_file=Path(args.stats_file).resolve() if args.stats_file else None,
     )
 
     try:

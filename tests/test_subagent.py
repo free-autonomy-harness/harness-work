@@ -12,6 +12,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
+from scripts.subagent_monitor import SubagentMonitor  # noqa: E402
 from scripts.subagent_protocol import (  # noqa: E402
     SubagentRequest,
     SubagentResponse,
@@ -146,6 +147,28 @@ class SubagentProtocolTest(unittest.TestCase):
         self.assertIn("HARNESS_WORKSPACE", SUBAGENT_HELPER_PY)
         self.assertIn("harness-subagent-request.json", SUBAGENT_HELPER_PY)
         self.assertIn("harness-subagent-response.json", SUBAGENT_HELPER_PY)
+
+
+class SubagentStatsTest(unittest.TestCase):
+    def test_monitor_counts_calls_into_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            stats = root / "out" / "subagents.json"
+            monitor = SubagentMonitor(
+                workspace=workspace,
+                api_key="x" * 12,
+                stats_file=stats,
+            )
+            self.assertEqual(json.loads(stats.read_text())["calls"], 0)
+            write_request(workspace, SubagentRequest.create("explore", "Find files"))
+            with mock.patch.object(monitor, "_call_nvidia", return_value="found"):
+                self.assertTrue(monitor.run_once())
+            data = json.loads(stats.read_text())
+            self.assertEqual(data["calls"], 1)
+            self.assertEqual(data["by_type"], {"explore": 1})
+            self.assertEqual(data["requests"][0]["status"], "completed")
 
 
 if __name__ == "__main__":

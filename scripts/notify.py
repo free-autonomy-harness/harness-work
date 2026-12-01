@@ -119,6 +119,17 @@ def render_state(state: dict[str, Any]) -> str:
     if state.get("finished") is not None:
         done = "да ✅" if str(state.get("finished")).lower() in {"1", "true", "yes"} else "нет — работа продолжается"
         lines.append(f"- Завершено: **{done}**")
+    sub = state.get("subagents")
+    if isinstance(sub, dict):
+        calls = sub.get("calls", 0)
+        failed = sub.get("failed", 0)
+        by_type = sub.get("by_type") or {}
+        detail = ", ".join(f"{k}={v}" for k, v in sorted(by_type.items())) if isinstance(by_type, dict) else ""
+        lines.append(
+            f"- Сабагентов за итерацию: **{calls}**"
+            + (f" (неудачных: {failed})" if failed else "")
+            + (f" — {detail}" if detail else "")
+        )
     plan = state.get("plan")
     if isinstance(plan, list) and plan:
         lines += ["", "План:"] + [f"{i}. {step}" for i, step in enumerate(plan, 1)]
@@ -264,6 +275,14 @@ def _main() -> int:
     agent_url = str(run.get("html_url") or "")
     conclusion = str(run.get("conclusion") or "")
     failed = conclusion != "success" or (meta is not None and meta.get("status") != "success")
+    subagents = (meta or {}).get("subagents") or {}
+    if not isinstance(subagents, dict):
+        subagents = {}
+    sub_calls = subagents.get("calls")
+    try:
+        sub_calls = int(sub_calls or 0)
+    except (TypeError, ValueError):
+        sub_calls = 0
     if failed:
         reason = ""
         if meta:
@@ -293,6 +312,7 @@ def _main() -> int:
             {
                 "finished": False,
                 "summary": detail[:600],
+                "subagents": {**subagents, "calls": sub_calls},
                 "next": "Устранить причину падения и вернуть задачу в очередь (`harness:task`).",
             },
         )
@@ -307,9 +327,11 @@ def _main() -> int:
         issue,
         "agent",
         "done",
-        f"route={route}, model={model}, attempts={len((meta or {}).get('attempts') or [])}",
+        f"route={route}, model={model}, "
+        f"attempts={len((meta or {}).get('attempts') or [])}, subagents={sub_calls}",
         url=agent_url,
     )
+    update_state(token, core_repo, issue, {"subagents": {**subagents, "calls": sub_calls}})
     update_progress(token, core_repo, issue, "patch", "done", "патч собран", url=agent_url)
     update_progress(
         token, core_repo, issue, "verify", "running", "guard и verify target", url=agent_url

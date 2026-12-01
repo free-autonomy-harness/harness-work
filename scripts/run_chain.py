@@ -417,6 +417,32 @@ def run_route(
         env_file.unlink(missing_ok=True)
 
 
+def load_subagent_stats(out_dir: Path) -> dict[str, Any]:
+    """Счётчик сабагентов из артефакта (пишется subagent_monitor.py)."""
+    empty: dict[str, Any] = {"calls": 0, "failed": 0, "by_type": {}, "requests": []}
+    path = out_dir / "subagents.json"
+    if not path.exists():
+        return empty
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (json.JSONDecodeError, OSError):
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    try:
+        empty["calls"] = int(data.get("calls") or 0)
+        empty["failed"] = int(data.get("failed") or 0)
+    except (TypeError, ValueError):
+        pass
+    by_type = data.get("by_type")
+    if isinstance(by_type, dict):
+        empty["by_type"] = by_type
+    requests = data.get("requests")
+    if isinstance(requests, list):
+        empty["requests"] = requests[:200]
+    return empty
+
+
 def sha256(path: Path) -> str:
     digest = hashlib.sha256()
     with path.open("rb") as fh:
@@ -467,6 +493,7 @@ def _main(argv: list[str] | None = None) -> int:
         "base_sha": args.base_sha,
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "attempts": attempts,
+        "subagents": load_subagent_stats(out_dir),
     }
 
     disabled = {name.strip() for name in args.disabled_routes.split(",") if name.strip() not in ("", "none")}
@@ -535,12 +562,14 @@ def _main(argv: list[str] | None = None) -> int:
                 "error": None,
             }
         )
+        meta["subagents"] = load_subagent_stats(out_dir)
         (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        log(f"success via {route['name']}, files={len(files)}")
+        log(f"success via {route['name']}, files={len(files)}, subagents={meta['subagents']['calls']}")
         return 0
 
     meta["status"] = "failed"
     meta["error"] = "all routes failed"
+    meta["subagents"] = load_subagent_stats(out_dir)
     patch_path.unlink(missing_ok=True)
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     log("all routes failed")
@@ -563,6 +592,7 @@ def main(argv: list[str] | None = None) -> int:
             "status": "failed",
             "error": f"{type(exc).__name__}: {exc}",
             "attempts": [],
+            "subagents": load_subagent_stats(out_dir),
         }
         (out_dir / "meta.json").write_text(
             json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
