@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Model chain runner: Hermes в Docker, fallback по маршрутам, сборка патча.
 
-Один маршрут = один контейнер. Workspace сбрасывается перед каждой попыткой.
-Ключ маршрута передаётся только в его контейнер через env-file (mode 0600).
+Первый маршрут получает чистый workspace. Если основной вызов предыдущей
+модели не прошёл, следующие маршруты продолжают накопленные правки и получают
+короткий handoff. Ключ маршрута передаётся только в его контейнер через
+env-file (mode 0600).
 """
 from __future__ import annotations
 
@@ -14,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -30,9 +33,17 @@ if str(ROOT) not in sys.path:
 from scripts.redact import redact  # noqa: E402
 
 DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"
+NVIDIA_KIMI_K31_PRO = "moonshotai/kimi-k3.1-pro"
+NVIDIA_MISTRAL_LARGE_4 = "mistralai/mistral-large-4-1t-a52b"
 NVIDIA_GLM53_FLASH = "z-ai/glm-5.3-flash"
-NVIDIA_ULTRA = "nvidia/nemotron-3-ultra-550b-a55b"
+NVIDIA_MINIMAX_M31_FLASH = "minimaxai/minimax-m3.1-flash"
 NVIDIA_SUPER_VL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
+PREFLIGHT_TIMEOUT_SECONDS = 300
+PREFLIGHT_PROMPT = "What is 2 + 2? Reply with only the number."
+PREFLIGHT_ONCE = Path(__file__).with_name("preflight_once.py")
+HEARTBEAT_SECONDS = 60
+HANDOFF_STATE_CHARS = 6000
+HANDOFF_LOG_CHARS = 4000
 
 # Сгенерированные каталоги не являются исходниками: не попадают ни в патч,
 # ни в verify-worktree (иначе проверки видят 17k файлов node_modules).
@@ -51,8 +62,10 @@ RSYNC_EXCLUDES = [
 ]
 
 ALLOWED_NVIDIA_MODELS = {
+    NVIDIA_KIMI_K31_PRO,
+    NVIDIA_MISTRAL_LARGE_4,
     NVIDIA_GLM53_FLASH,
-    NVIDIA_ULTRA,
+    NVIDIA_MINIMAX_M31_FLASH,
     NVIDIA_SUPER_VL,
 }
 
@@ -84,6 +97,15 @@ def validate_chain(chain: list[dict[str, Any]]) -> None:
                 raise ChainError(f"{name}: NVIDIA model not allowed: {model}. Allowed: {sorted(ALLOWED_NVIDIA_MODELS)}")
             if key_env != "NVIDIA_API_KEY":
                 raise ChainError(f"{name}: nvidia route must use NVIDIA_API_KEY")
+            preflight_params = route.get("preflight_params", {})
+            if not isinstance(preflight_params, dict) or set(preflight_params) - {
+                "max_tokens", "seed", "temperature", "top_p",
+                "frequency_penalty", "presence_penalty", "reasoning_effort",
+            }:
+                raise ChainError(f"{name}: invalid preflight_params")
+            timeout_seconds = route.get("timeout_seconds")
+            if not isinstance(timeout_seconds, int) or timeout_seconds <= 0:
+                raise ChainError(f"{name}: timeout_seconds must be positive int")
             # Optional subagent config
             subagent = route.get("subagent")
             if subagent is not None:
@@ -108,6 +130,103 @@ def route_environment(route: dict[str, Any]) -> dict[str, str]:
     if not key:
         raise ChainError(f"{key_env} is not set")
     return {key_env: key}
+
+
+def preflight_route(route: dict[str, Any], *, timeout: int = PREFLIGHT_TIMEOUT_SECONDS) -> dict[str, Any]:
+    """Короткий NVIDIA вызов с жёстким внешним лимитом.
+
+    Процесс-обёртка нужен, потому что socket timeout в urllib ограничивает
+    отдельную сетевую операцию, а не весь запрос: медленный поток байт мог бы
+    тянуться дольше пяти минут. Основной Hermes-вызов не стартует при провале.
+    """
+    started = time.monotonic()
+    env_values = route_environment(route)
+    secrets = list(env_values.values())
+    payload = {
+        "model": route["model"],
+        "messages": [{"role": "user", "content": PREFLIGHT_PROMPT}],
+        "stream": False,
+        **route.get("preflight_params", {}),
+    }
+
+    def result(exit_code: int | None, error: str | None) -> dict[str, Any]:
+        return {
+            "exit": exit_code,
+            "duration_s": round(time.monotonic() - started, 2),
+            "error": error,
+        }
+
+    child_env = {
+        **os.environ,
+        **env_values,
+        "NVIDIA_PREFLIGHT_HTTP_TIMEOUT": str(max(10, timeout - 10)),
+    }
+    try:
+        proc = subprocess.run(
+            [sys.executable, str(PREFLIGHT_ONCE)],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=timeout,
+            env=child_env,
+        )
+    except subprocess.TimeoutExpired as exc:
+        return result(
+            None,
+            redact(f"preflight timeout after {timeout}s", extra_secrets=secrets),
+        )
+    except OSError as exc:
+        return result(None, redact(f"cannot run preflight: {exc}", extra_secrets=secrets))
+
+    output = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
+    try:
+        data = json.loads(proc.stdout.strip().splitlines()[-1])
+        if proc.returncode == 0 and data.get("ok"):
+            return result(0, None)
+        error = str(data.get("error") or output[-1000:])
+    except (json.JSONDecodeError, IndexError, TypeError):
+        error = f"invalid preflight output: {output[-1000:]}"
+    return result(
+        proc.returncode if proc.returncode != 0 else 1,
+        redact(error, extra_secrets=secrets),
+    )
+
+
+def activity_snapshot(workspace: Path, out_dir: Path) -> dict[str, Any]:
+    """Последняя файловая активность agent/subagent для heartbeat и meta."""
+    latest = 0.0
+    skipped = {".git", "node_modules", "dist", "build", "coverage", ".next", ".turbo"}
+    for root_path in (workspace, out_dir):
+        if not root_path.exists():
+            continue
+        for root, dirs, files in os.walk(root_path):
+            dirs[:] = [name for name in dirs if name not in skipped]
+            for name in files:
+                try:
+                    latest = max(latest, (Path(root) / name).stat().st_mtime)
+                except OSError:
+                    continue
+    now = time.time()
+    stamp = latest or now
+    return {
+        "last_activity": datetime.fromtimestamp(stamp, timezone.utc).isoformat(timespec="seconds"),
+        "last_activity_age_s": round(max(0.0, now - stamp), 2),
+    }
+
+
+def start_heartbeat(route_name: str, workspace: Path, out_dir: Path, started: float) -> threading.Event:
+    stop = threading.Event()
+
+    def heartbeat() -> None:
+        while not stop.wait(HEARTBEAT_SECONDS):
+            activity = activity_snapshot(workspace, out_dir)
+            log(
+                f"route {route_name} heartbeat elapsed={round(time.monotonic() - started)}s "
+                f"last_activity={activity['last_activity']} age={activity['last_activity_age_s']}s"
+            )
+
+    threading.Thread(target=heartbeat, name=f"heartbeat-{route_name}", daemon=True).start()
+    return stop
 
 
 def reset_workspace(base: Path, workspace: Path) -> None:
@@ -355,11 +474,12 @@ def run_route(
     out_dir: Path,
     timeout: int,
     image: str,
+    reset: bool = True,
 ) -> dict[str, Any]:
-    # Per-route timeout (timeout_seconds в chain) важнее глобального:
-    # GLM-5.3-Flash на Cloudflare холодно стартует и требует больше времени.
+    # Per-route timeout (timeout_seconds в chain) важнее глобального.
     timeout = int(route.get("timeout_seconds") or timeout)
-    reset_workspace(base, workspace)
+    if reset or not workspace.exists():
+        reset_workspace(base, workspace)
     env_values = route_environment(route)
     # Write env file to RUNNER_TEMP (not out/) so secrets never land in the
     # uploaded harness-output artifact (gitleaks only scans workspace).
@@ -370,6 +490,7 @@ def run_route(
     container_name = f"harness-{uuid.uuid4().hex[:12]}"
     log_path = out_dir / f"route-{route['name']}.log"
     started = time.monotonic()
+    heartbeat_stop = start_heartbeat(str(route["name"]), workspace, out_dir, started)
     try:
         cmd = docker_command(
             route,
@@ -388,6 +509,7 @@ def run_route(
         )
         if proc.returncode != 0:
             return {
+                **activity_snapshot(workspace, out_dir),
                 "route": route["name"],
                 "exit": proc.returncode,
                 "duration_s": duration,
@@ -396,7 +518,13 @@ def run_route(
                     f"{redact(proc.stderr[-2000:], extra_secrets=list(env_values.values()))}"
                 ),
             }
-        return {"route": route["name"], "exit": 0, "duration_s": duration, "error": None}
+        return {
+            **activity_snapshot(workspace, out_dir),
+            "route": route["name"],
+            "exit": 0,
+            "duration_s": duration,
+            "error": None,
+        }
     except subprocess.TimeoutExpired as exc:
         subprocess.run(["docker", "rm", "-f", container_name], text=True, capture_output=True)
         out = (exc.stdout or b"") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
@@ -413,6 +541,7 @@ def run_route(
             encoding="utf-8",
         )
         return {
+            **activity_snapshot(workspace, out_dir),
             "route": route["name"],
             "exit": None,
             "duration_s": round(time.monotonic() - started, 2),
@@ -420,13 +549,106 @@ def run_route(
         }
     except OSError as exc:
         return {
+            **activity_snapshot(workspace, out_dir),
             "route": route["name"],
             "exit": None,
             "duration_s": round(time.monotonic() - started, 2),
             "error": f"cannot start docker: {exc}",
         }
     finally:
+        heartbeat_stop.set()
         env_file.unlink(missing_ok=True)
+
+
+def build_handoff(
+    base: Path,
+    workspace: Path,
+    out_dir: Path,
+    attempts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Ограниченный контекст continuation без полного transcript и секретов."""
+    history = []
+    for attempt in attempts:
+        history.append(
+            {
+                "route": attempt.get("route"),
+                "model": attempt.get("model"),
+                "exit": attempt.get("exit"),
+                "error": redact(str(attempt.get("error") or ""))[:500],
+            }
+        )
+
+    state_path = workspace / "harness-state.json"
+    try:
+        state = redact(state_path.read_text(encoding="utf-8", errors="replace"))[:HANDOFF_STATE_CHARS]
+    except OSError:
+        state = ""
+
+    files: list[str] = []
+    patch_error = ""
+    with tempfile.TemporaryDirectory(prefix="harness-handoff-") as tmp:
+        try:
+            _, files = make_patch(base, workspace, Path(tmp) / "patch.diff")
+        except ChainError as exc:
+            if str(exc) != "empty patch":
+                patch_error = redact(str(exc))[:500]
+
+    log_route = ""
+    log_tail = ""
+    for attempt in reversed(attempts):
+        route_name = str(attempt.get("route") or "")
+        if not route_name:
+            continue
+        path = out_dir / f"route-{route_name}.log"
+        if not path.exists():
+            continue
+        log_route = route_name
+        log_tail = redact(path.read_text(encoding="utf-8", errors="replace"))[-HANDOFF_LOG_CHARS:]
+        break
+
+    handoff = {
+        "attempts": history,
+        "changed_files": files[:200],
+        "changed_files_truncated": len(files) > 200,
+        "state": state,
+        "patch_error": patch_error,
+        "log_route": log_route,
+        "log_tail": log_tail,
+    }
+    (out_dir / "handoff.json").write_text(
+        json.dumps(handoff, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+    return handoff
+
+
+def prompt_with_handoff(prompt: str, handoff: dict[str, Any]) -> str:
+    files = handoff.get("changed_files") or []
+    files_text = "\n".join(f"- {name}" for name in files) or "(изменений не обнаружено)"
+    if handoff.get("changed_files_truncated"):
+        files_text += "\n- … (список ограничен 200 файлами)"
+    sections = [
+        "",
+        "## Harness route handoff",
+        "Предыдущий маршрут завершился ошибкой или timeout. `/workspace` содержит"
+        " его накопленные правки: они могут быть незавершёнными. Не начинай задачу"
+        " с нуля; проверь эти файлы, исправь/продолжи их и обязательно повтори"
+        " проверки. Не считай прошлый diff корректным без собственной проверки.",
+        "Ошибки предыдущих маршрутов (без полного transcript):",
+        json.dumps(handoff.get("attempts") or [], ensure_ascii=False),
+        "Изменённые файлы, обнаруженные относительно base:",
+        files_text,
+    ]
+    if handoff.get("patch_error"):
+        sections.append(f"Ошибка при подготовке списка изменений: {handoff['patch_error']}")
+    if handoff.get("state"):
+        sections += ["Содержимое `harness-state.json` (ограничено):", str(handoff["state"])]
+    if handoff.get("log_tail"):
+        sections += [
+            f"Последние {HANDOFF_LOG_CHARS} символов лога `{handoff['log_route']}`"
+            " (redacted; это не полный transcript):",
+            str(handoff["log_tail"]),
+        ]
+    return prompt + "\n" + "\n\n".join(sections) + "\n"
 
 
 def load_subagent_stats(out_dir: Path) -> dict[str, Any]:
@@ -499,6 +721,7 @@ def _main(argv: list[str] | None = None) -> int:
 
     attempts: list[dict[str, Any]] = []
     patch_path = out_dir / "patch.diff"
+    patch_path.unlink(missing_ok=True)
     meta: dict[str, Any] = {
         "target": args.target,
         "issue": args.issue,
@@ -516,28 +739,65 @@ def _main(argv: list[str] | None = None) -> int:
         disabled = set()
     elif len(available_routes) < len(chain):
         log(f"WARNING: {len(chain) - len(available_routes)} route(s) disabled by smoke gate: {', '.join(disabled)}")
-    for route in available_routes:
+    for index, route in enumerate(available_routes):
         log(f"try {route['name']} ({route['provider']}/{route['model']})")
+        try:
+            preflight = preflight_route(route)
+        except ChainError as exc:
+            preflight = {"exit": None, "error": str(exc)}
+        attempts.append(
+            {
+                "kind": "preflight",
+                "route": route["name"],
+                "model": route["model"],
+                **preflight,
+            }
+        )
+        if preflight.get("exit") != 0:
+            log(f"route {route['name']} skipped by preflight: {preflight.get('error')}")
+            continue
+        log(f"route {route['name']} preflight ok")
+
+        route_prompt = prompt
+        reset = True
+        main_attempts = [a for a in attempts if a.get("kind") == "route"]
+        if index > 0 and main_attempts:
+            # Не сбрасываем накопленные правки: следующая модель продолжает
+            # работу. Полный transcript не передаём — только короткий handoff.
+            handoff = build_handoff(base, workspace, out_dir, attempts)
+            route_prompt = prompt_with_handoff(prompt, handoff)
+            reset = False
         try:
             attempt = run_route(
                 route,
-                prompt=prompt,
+                prompt=route_prompt,
                 base=base,
                 workspace=workspace,
                 out_dir=out_dir,
                 timeout=args.timeout,
                 image=args.image,
+                reset=reset,
             )
         except ChainError as exc:
-            attempt = {"route": route["name"], "exit": None, "error": str(exc)}
+            attempt = {
+                "kind": "route",
+                "route": route["name"],
+                "model": route["model"],
+                "exit": None,
+                "error": str(exc),
+            }
+        attempt.setdefault("kind", "route")
+        attempt.setdefault("model", route["model"])
         attempts.append(attempt)
         if attempt.get("exit") != 0:
+            patch_path.unlink(missing_ok=True)
             log(f"route {route['name']} failed: {attempt.get('error')}")
             continue
         try:
             patch_path, files = make_patch(base, workspace, patch_path)
         except ChainError as exc:
             attempt["error"] = str(exc)
+            patch_path.unlink(missing_ok=True)
             log(f"route {route['name']} produced no patch: {exc}")
             continue
 
@@ -546,6 +806,7 @@ def _main(argv: list[str] | None = None) -> int:
                 check_results = verify_patch(base, workspace, verify_checks, args.target, patch=patch_path)
             except ChainError as exc:
                 attempt["error"] = str(exc)
+                patch_path.unlink(missing_ok=True)
                 log(f"route {route['name']} could not be verified: {exc}")
                 continue
             attempt["verify"] = check_results
@@ -583,6 +844,11 @@ def _main(argv: list[str] | None = None) -> int:
     meta["error"] = "all routes failed"
     meta["subagents"] = load_subagent_stats(out_dir)
     patch_path.unlink(missing_ok=True)
+    if workspace.exists():
+        try:
+            build_handoff(base, workspace, out_dir, attempts)
+        except ChainError:
+            pass
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     log("all routes failed")
     return 1

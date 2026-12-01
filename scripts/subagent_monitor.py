@@ -2,8 +2,8 @@
 """Harness subagent monitor: runs alongside Hermes, executes subagent requests via NVIDIA API.
 
 This monitor polls for `harness-subagent-request.json` in the workspace,
-executes the requested task using the same NVIDIA model (Nemotron 3 Ultra)
-that Hermes uses, and writes the response to `harness-subagent-response.json`.
+executes requested subagent tasks through the same ordered NVIDIA model chain
+as the main agent and writes the response to `harness-subagent-response.json`.
 
 Runs in GitHub Actions runner (outside container), has access to NVIDIA_API_KEY.
 """
@@ -36,7 +36,18 @@ from scripts.subagent_protocol import (  # noqa: E402
 
 
 NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
-DEFAULT_MODEL = "nvidia/nemotron-3-ultra-550b-a55b"
+DEFAULT_CHAIN = Path(__file__).with_name("model_chain.json")
+
+
+def load_chain_models(path: Path = DEFAULT_CHAIN) -> list[str]:
+    """Точный общий порядок main/subagent: единственный источник — model_chain.json."""
+    chain = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(chain, list) or not chain:
+        raise ValueError(f"empty model chain: {path}")
+    models = [str(route.get("model") or "") for route in chain]
+    if any(not model for model in models):
+        raise ValueError(f"model chain has empty model: {path}")
+    return models
 
 
 class SubagentMonitor:
@@ -44,14 +55,20 @@ class SubagentMonitor:
         self,
         workspace: Path,
         api_key: str,
-        model: str = DEFAULT_MODEL,
+        model: str | None = None,
+        models: list[str] | None = None,
         poll_interval: float = 0.5,
         default_timeout: int = 120,
         stats_file: Path | None = None,
     ):
         self.workspace = workspace.resolve()
         self.api_key = api_key
-        self.model = model
+        self.models = list(models or ([model] if model else load_chain_models()))
+        if not self.models:
+            raise ValueError("subagent model chain is empty")
+        # Сохраняем атрибут для совместимости логов/старого вызова.
+        self.model = self.models[0]
+        self.last_model = ""
         self.poll_interval = poll_interval
         self.default_timeout = default_timeout
         self.running = False
@@ -78,10 +95,10 @@ class SubagentMonitor:
         except OSError as exc:
             print(f"[subagent-monitor] cannot write stats: {exc}", file=sys.stderr)
 
-    def _call_nvidia(self, prompt: str, system_prompt: str, timeout: int) -> str:
-        """Call NVIDIA chat completions API with retry logic."""
+    def _call_nvidia(self, prompt: str, system_prompt: str, timeout: int, model: str | None = None) -> str:
+        """Call one NVIDIA model with bounded retries; fallback lives in _execute_subagent."""
         payload = {
-            "model": self.model,
+            "model": model or self.model,
             "messages": [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": prompt},
@@ -167,31 +184,35 @@ class SubagentMonitor:
         if request.type == "explore":
             user_prompt += f"\n\nWorkspace root: {self.workspace}"
 
-        try:
-            result_text = self._call_nvidia(
-                prompt=user_prompt,
-                system_prompt=system_prompt,
-                timeout=request.timeout_seconds,
-            )
+        errors: list[str] = []
+        for model in self.models:
+            try:
+                result_text = self._call_nvidia(
+                    prompt=user_prompt,
+                    system_prompt=system_prompt,
+                    timeout=request.timeout_seconds,
+                    model=model,
+                )
+                if not isinstance(result_text, str) or not result_text.strip():
+                    raise RuntimeError("empty model output")
+                self.last_model = model
+                return SubagentResponse(
+                    id=request.id,
+                    status="completed",
+                    result=result_text[:50000],  # cap response size
+                )
+            except urllib.error.HTTPError as e:
+                errors.append(f"{model}: NVIDIA API {e.code}")
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"{model}: {type(e).__name__}: {e}")
+            print(f"[subagent-monitor] route failed, trying next: {errors[-1]}", file=sys.stderr)
 
-            return SubagentResponse(
-                id=request.id,
-                status="completed",
-                result=result_text[:50000],  # cap response size
-            )
-        except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", "replace")[:2000]
-            return SubagentResponse(
-                id=request.id,
-                status="failed",
-                error=f"NVIDIA API {e.code}: {err_body}",
-            )
-        except Exception as e:  # noqa: BLE001
-            return SubagentResponse(
-                id=request.id,
-                status="failed",
-                error=f"{type(e).__name__}: {e}",
-            )
+        self.last_model = ""
+        return SubagentResponse(
+            id=request.id,
+            status="failed",
+            error="all subagent routes failed: " + "; ".join(errors),
+        )
 
     def run_once(self) -> bool:
         """Process one request if available. Returns True if request was processed."""
@@ -222,6 +243,7 @@ class SubagentMonitor:
                 "id": request.id,
                 "type": kind,
                 "status": response.status,
+                "model": self.last_model or None,
                 "duration_s": round(time.monotonic() - started, 2),
             }
         )
@@ -234,7 +256,7 @@ class SubagentMonitor:
     def run(self) -> None:
         """Main loop."""
         self.running = True
-        print(f"[subagent-monitor] Started, watching {self.workspace} (model: {self.model})")
+        print(f"[subagent-monitor] Started, watching {self.workspace} (chain: {' -> '.join(self.models)})")
 
         def handle_signal(signum, frame):
             print(f"[subagent-monitor] Received signal {signum}, shutting down")
@@ -257,7 +279,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Harness subagent monitor (NVIDIA API)")
     parser.add_argument("--workspace", required=True, help="Workspace directory to watch")
     parser.add_argument("--api-key", required=True, help="NVIDIA API key")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="NVIDIA model to use")
+    parser.add_argument("--chain", default=str(DEFAULT_CHAIN), help="общий model_chain.json")
+    parser.add_argument("--model", default="", help="необязательный single-model override из chain")
     parser.add_argument("--poll-interval", type=float, default=0.5, help="Poll interval in seconds")
     parser.add_argument("--timeout", type=int, default=120, help="Default subagent timeout")
     parser.add_argument(
@@ -272,10 +295,21 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: workspace {workspace} does not exist", file=sys.stderr)
         return 1
 
+    try:
+        chain_models = load_chain_models(Path(args.chain).resolve())
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        print(f"Error: cannot load subagent chain: {exc}", file=sys.stderr)
+        return 1
+    if args.model:
+        if args.model not in chain_models:
+            print(f"Error: --model is not in {args.chain}: {args.model}", file=sys.stderr)
+            return 1
+        chain_models = [args.model]
+
     monitor = SubagentMonitor(
         workspace=workspace,
         api_key=args.api_key,
-        model=args.model,
+        models=chain_models,
         poll_interval=args.poll_interval,
         default_timeout=args.timeout,
         stats_file=Path(args.stats_file).resolve() if args.stats_file else None,

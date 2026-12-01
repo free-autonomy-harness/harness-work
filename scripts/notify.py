@@ -305,11 +305,16 @@ def _main() -> int:
         update_progress(token, core_repo, issue, "agent", "failed", detail[:300], url=agent_url)
         # Состояние обязано остаться в issue и при провале: иначе задача
         # «пустая», план не виден, а восстановление требует ручного действия.
+        # Важно не оставить ledger от прошлого успешного прогона: это и было
+        # источником «state говорит об одном run, ошибка о другом».
         update_state(
             token,
             core_repo,
             issue,
             {
+                "run_id": str(run_id),
+                "work_run_url": agent_url,
+                "publish_run_url": "",
                 "finished": False,
                 "summary": detail[:600],
                 "subagents": {**subagents, "calls": sub_calls},
@@ -321,6 +326,8 @@ def _main() -> int:
 
     route = str((meta or {}).get("route") or "unknown")
     model = str((meta or {}).get("model") or "unknown")
+    attempt_items = (meta or {}).get("attempts") or []
+    main_attempts = sum(1 for item in attempt_items if item.get("kind") != "preflight")
     update_progress(
         token,
         core_repo,
@@ -328,10 +335,19 @@ def _main() -> int:
         "agent",
         "done",
         f"route={route}, model={model}, "
-        f"attempts={len((meta or {}).get('attempts') or [])}, subagents={sub_calls}",
+        f"attempts={main_attempts}, subagents={sub_calls}",
         url=agent_url,
     )
-    update_state(token, core_repo, issue, {"subagents": {**subagents, "calls": sub_calls}})
+    update_state(
+        token,
+        core_repo,
+        issue,
+        {
+            "run_id": str(run_id),
+            "work_run_url": agent_url,
+            "subagents": {**subagents, "calls": sub_calls},
+        },
+    )
     update_progress(token, core_repo, issue, "patch", "done", "патч собран", url=agent_url)
     update_progress(
         token, core_repo, issue, "verify", "running", "guard и verify target", url=agent_url

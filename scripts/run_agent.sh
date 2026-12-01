@@ -14,14 +14,22 @@ VERIFY_JSON="${8:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# Monitor стартует до run_chain и иначе может выйти на свежем runner, где
+# workspace ещё не создан. run_chain позже безопасно пересоздаст этот путь.
+mkdir -p "${WORKSPACE}" "${OUT}"
+
 # Start subagent monitor in background (if NVIDIA_API_KEY available)
 MONITOR_PID=""
 if [[ -n "${NVIDIA_API_KEY:-}" ]]; then
     echo "[run_agent] Starting subagent monitor..."
+    MONITOR_CHAIN_ARGS=(--chain "${SCRIPT_DIR}/model_chain.json")
+    if [[ -n "${HERMES_SUBAGENT_MODEL:-}" ]]; then
+        MONITOR_CHAIN_ARGS+=(--model "${HERMES_SUBAGENT_MODEL}")
+    fi
     python3 "${SCRIPT_DIR}/subagent_monitor.py" \
         --workspace "${WORKSPACE}" \
         --api-key "${NVIDIA_API_KEY}" \
-        --model "${HERMES_SUBAGENT_MODEL:-nvidia/nemotron-3-ultra-550b-a55b}" \
+        "${MONITOR_CHAIN_ARGS[@]}" \
         --poll-interval 0.5 \
         --timeout 120 \
         --stats-file "${OUT}/subagents.json" &

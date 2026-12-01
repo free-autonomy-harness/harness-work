@@ -44,7 +44,8 @@ concurrency:
 jobs:
   agent:
     runs-on: ubuntu-latest
-    timeout-minutes: 115
+    # На GitHub-hosted лимит всё равно 360; переменная помогает на self-hosted.
+    timeout-minutes: ${{ vars.HARNESS_AGENT_TIMEOUT_MINUTES || 360 }}
     env:
       HARNESS_BOT_LOGIN: free-autonomy-harness-bot[bot]
     steps:
@@ -133,9 +134,13 @@ jobs:
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
-          HERMES_TIMEOUT_SECONDS: "1200"
+          # Прямо не используется, если в chain задан timeout_seconds, но
+          # остаётся запасным значением для маршрута без таймаута.
+          HERMES_TIMEOUT_SECONDS: "3600"
           DISABLED_ROUTES: ${{ vars.HERMES_DISABLED_ROUTES || '' }}
-          HERMES_SUBAGENT_MODEL: ${{ vars.HERMES_SUBAGENT_MODEL || 'nvidia/nemotron-3-ultra-550b-a55b' }}
+          # Пусто = тот же пятиступенчатый chain, что и у основного агента.
+          # Переменная нужна только для аварийного single-model override.
+          HERMES_SUBAGENT_MODEL: ${{ vars.HERMES_SUBAGENT_MODEL || '' }}
           TARGET: ${{ inputs.target }}
           ISSUE: ${{ inputs.issue }}
           BASE_SHA: ${{ inputs.base_sha }}
@@ -193,7 +198,7 @@ jobs:
               print(f"- status: {meta.get('status')}")
               print(f"- route: {meta.get('route')}")
               print(f"- model: {meta.get('model')}")
-              print(f"- attempts: {len(meta.get('attempts') or [])}")
+              print(f"- attempts: {sum(1 for item in (meta.get('attempts') or []) if item.get('kind') != 'preflight')}")
               if meta.get("error"):
                   print(f"- error: {str(meta['error'])[:200]}")
           else:

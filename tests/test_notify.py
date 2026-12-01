@@ -70,10 +70,14 @@ class NotifyTest(unittest.TestCase):
             self.assertIn(("PATCH", "/repos/o/harness-core/issues/comments/123"), paths)
             self.assertIn(("DELETE", "/repos/o/harness-core/issues/10/labels/harness%3Aactive"), paths)
             self.assertIn(("POST", "/repos/o/harness-core/issues/10/labels"), paths)
-            # Никакого отдельного «агент не дал патч»: только состояние/план.
+            # Никакого отдельного «агент не даст патч»: только состояние/план.
             posted = [d for m, p, d in calls if m == "POST" and p.endswith("/comments")]
             self.assertTrue(posted)
             self.assertTrue(all(notify.STATE_MARKER in str(d.get("body")) for d in posted))
+            # Ledger не должен оставаться от предыдущего успешного run.
+            self.assertIn('"run_id": "46509194121"', posted[0]["body"])
+            self.assertIn('"work_run_url": "https://github.com/o/harness-work/actions/runs/46509194121"', posted[0]["body"])
+            self.assertIn('"publish_run_url": ""', posted[0]["body"])
 
     def test_failure_updates_existing_state_comment(self) -> None:
         """Если state уже есть, его редактируем, а не создаём второй."""
@@ -138,6 +142,13 @@ class NotifyTest(unittest.TestCase):
                 "/repos/o/harness-core/issues/comments",
                 [p for m, p, _ in calls if m == "POST"],
             )
+            state_patch = next(
+                d for m, p, d in calls
+                if m == "PATCH" and p.endswith("/issues/comments/10")
+            )
+            self.assertIn('"run_id": "1"', state_patch["body"])
+            self.assertIn('"work_run_url": "https://example.test/run"', state_patch["body"])
+            self.assertIn('"publish_run_url": ""', state_patch["body"])
 
     def test_scripts_import_in_script_mode(self) -> None:
         """CI запускает `python scripts/x.py`: корень репозитория не в sys.path."""

@@ -12,7 +12,7 @@ from unittest import mock
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
-from scripts.subagent_monitor import SubagentMonitor  # noqa: E402
+from scripts.subagent_monitor import SubagentMonitor, load_chain_models  # noqa: E402
 from scripts.subagent_protocol import (  # noqa: E402
     SubagentRequest,
     SubagentResponse,
@@ -150,6 +150,46 @@ class SubagentProtocolTest(unittest.TestCase):
 
 
 class SubagentStatsTest(unittest.TestCase):
+    def test_default_chain_matches_main_agent_order(self) -> None:
+        self.assertEqual(
+            load_chain_models(),
+            [
+                "moonshotai/kimi-k3.1-pro",
+                "mistralai/mistral-large-4-1t-a52b",
+                "z-ai/glm-5.3-flash",
+                "minimaxai/minimax-m3.1-flash",
+                "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            ],
+        )
+
+    def test_monitor_uses_same_chain_fallback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            stats = root / "out" / "subagents.json"
+            monitor = SubagentMonitor(
+                workspace=workspace,
+                api_key="x" * 12,
+                models=["first", "second"],
+                stats_file=stats,
+            )
+            write_request(workspace, SubagentRequest.create("general", "Continue work"))
+            seen: list[str] = []
+
+            def fake_call(prompt, system_prompt, timeout, model=None):
+                seen.append(str(model))
+                if model == "first":
+                    raise TimeoutError("stalled")
+                return "continued"
+
+            with mock.patch.object(monitor, "_call_nvidia", side_effect=fake_call):
+                self.assertTrue(monitor.run_once())
+            self.assertEqual(seen, ["first", "second"])
+            data = json.loads(stats.read_text())
+            self.assertEqual(data["requests"][0]["status"], "completed")
+            self.assertEqual(data["requests"][0]["model"], "second")
+
     def test_monitor_counts_calls_into_artifact(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

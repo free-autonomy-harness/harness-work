@@ -14,10 +14,12 @@ jobs:
       fail-fast: false
       matrix:
         route:
-          # Маршруты должны совпадать с scripts/model_chain.json (SuperVL -> Ultra).
-          # glm-5.3-flash удалён из chain — d75988e оставил здесь устаревший вход.
+          # Маршруты должны совпадать с scripts/model_chain.json.
+          - kimi-k31-pro-nvidia
+          - mistral-large-4-nvidia
+          - glm-5.3-flash-nvidia
+          - minimax-m3.1-flash-nvidia
           - nemotron-super-vl-nvidia
-          - nemotron-ultra-nvidia
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,10 +31,10 @@ jobs:
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
         run: |
           set +e
-          # Use --preflight for quick availability check (10 min) instead of full route timeout (20-40 min)
+          # Живой endpoint + точный model ID, максимум 5 минут, как preflight в work/agent.
           python3 scripts/smoke_model.py --route "${{ matrix.route }}" \
             --preflight \
-            --timeout "${{ vars.HERMES_SMOKE_TIMEOUT_SECONDS || '600' }}" \
+            --timeout "${{ vars.HERMES_SMOKE_TIMEOUT_SECONDS || '300' }}" \
             --json-out "result-${{ matrix.route }}.json"
           rc=$?
           set -e

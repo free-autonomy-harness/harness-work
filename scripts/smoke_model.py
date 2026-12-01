@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke одного маршрута model_chain.json через официальный Hermes image."""
+"""Smoke маршрута: --preflight через NVIDIA API, полный — через Hermes image."""
 from __future__ import annotations
 
 import argparse
@@ -20,7 +20,7 @@ if str(ROOT) not in sys.path:
 
 from scripts.run_chain import (  # noqa: E402
     DEFAULT_IMAGE,
-    log,
+    preflight_route,
     run_route,
     validate_chain,
 )
@@ -30,13 +30,13 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--route", required=True)
     parser.add_argument("--chain", default=str(Path(__file__).with_name("model_chain.json")))
-    parser.add_argument("--timeout", type=int, default=600)
+    parser.add_argument("--timeout", type=int, default=300)
     parser.add_argument("--image", default=os.environ.get("HERMES_IMAGE", DEFAULT_IMAGE))
     parser.add_argument("--json-out", default=None, help="write machine-readable result here")
     parser.add_argument(
         "--preflight",
         action="store_true",
-        help="ignore route timeout_seconds and use --timeout (fast availability check)",
+        help="быстрая API-проверка 2+2 (до --timeout сек), без Hermes и workspace",
     )
     args = parser.parse_args(argv)
 
@@ -61,23 +61,26 @@ def main(argv: list[str] | None = None) -> int:
             ["git", "-C", str(base), "-c", "user.name=harness", "-c", "user.email=harness@local", "commit", "-qm", "init"],
             check=True,
         )
-        run_route_route = dict(route)
+        text = ""
         if args.preflight:
-            run_route_route.pop("timeout_seconds", None)
-        result = run_route(
-            run_route_route,
-            prompt="Reply with exactly: OK",
-            base=base,
-            workspace=workspace,
-            out_dir=out,
-            timeout=args.timeout,
-            image=args.image,
-        )
-        log_file = out / f"route-{route['name']}.log"
-        text = log_file.read_text(encoding="utf-8").strip() if log_file.exists() else ""
-        if result.get("exit") == 0 and not text:
-            result["exit"] = 1
-            result["error"] = "empty model output"
+            # Это проверяет живой endpoint и точный model ID за один вызов.
+            # Полный Hermes smoke — тот же сценарий без --preflight.
+            result = preflight_route(route, timeout=args.timeout)
+        else:
+            result = run_route(
+                dict(route),
+                prompt="Reply with exactly: OK",
+                base=base,
+                workspace=workspace,
+                out_dir=out,
+                timeout=args.timeout,
+                image=args.image,
+            )
+            log_file = out / f"route-{route['name']}.log"
+            text = log_file.read_text(encoding="utf-8").strip() if log_file.exists() else ""
+            if result.get("exit") == 0 and not text:
+                result["exit"] = 1
+                result["error"] = "empty model output"
         if args.json_out:
             Path(args.json_out).write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(json.dumps(result, indent=2, ensure_ascii=False))
