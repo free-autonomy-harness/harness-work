@@ -11,9 +11,19 @@ import sys
 import tempfile
 from pathlib import Path
 
-sys.path.insert(0, str(Path(__file__).resolve().parent))
+# smoke_model запускается как `python3 scripts/smoke_model.py`, поэтому
+# импортировать run_chain нужно как модуль пакета scripts (run_chain внутри
+# сам импортирует scripts.redact).
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-from run_chain import DEFAULT_IMAGE, log, run_route, validate_chain  # noqa: E402
+from scripts.run_chain import (  # noqa: E402
+    DEFAULT_IMAGE,
+    log,
+    run_route,
+    validate_chain,
+)
 
 
 def main(argv: list[str] | None = None) -> int:

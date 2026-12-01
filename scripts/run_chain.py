@@ -20,6 +20,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+# run_chain запускается по абсолютному пути из run_agent.sh, поэтому
+# sys.path[0] — scripts/, а не корень репозитория. Неявно полагаться на
+# текущую директорию нельзя: импорт scripts.redact падал в Actions.
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from scripts.redact import redact  # noqa: E402
 
 DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"

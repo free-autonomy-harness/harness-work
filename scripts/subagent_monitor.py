@@ -20,8 +20,10 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Optional
 
-# Add parent to path for imports
-sys.path.insert(0, str(Path(__file__).parent.parent))
+# Add parent to path for imports (script-mode: sys.path[0] is scripts/)
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
 from scripts.subagent_protocol import (  # noqa: E402
     SubagentRequest,

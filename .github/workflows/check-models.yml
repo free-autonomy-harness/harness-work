@@ -14,7 +14,8 @@ jobs:
       fail-fast: false
       matrix:
         route:
-          - glm-5.3-flash-nvidia
+          # Маршруты должны совпадать с scripts/model_chain.json.
+          # glm-5.3-flash удалён из chain — d75988e оставил здесь устаревший вход.
           - nemotron-ultra-nvidia
           - nemotron-super-vl-nvidia
     steps:

@@ -11,6 +11,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+# Скрипт запускается и как `python scripts/progress.py`, и как модуль
+# `python -m scripts.progress`, и из uniteст-запуска из корня репозитория.
+# Гарантированно добавляем корень, иначе `scripts.redact` не импортируется,
+# когда sys.path[0] — каталог scripts/.
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
 from scripts.redact import redact  # noqa: E402
 
 MARKER = "<!-- harness-progress v1 -->"

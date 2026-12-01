@@ -14,7 +14,14 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from progress import MARKER, render, redact
+# notify запускается как `python scripts/notify.py`: sys.path[0] — scripts/,
+# а не корень репозитория. Без явного корня импорт progress падал ещё до
+# main(), поэтому notify не успевал даже пометить агента failed.
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.progress import MARKER, render, redact  # noqa: E402
 
 
 def api(method: str, path: str, token: str, data: dict | None = None) -> dict | None:
@@ -108,7 +115,7 @@ def update_progress(
         )
         progress[stage] = {
             "state": state,
-            "detail": detail[:300],
+            "detail": redact(detail)[:300],
             "url": url or run_url,
         }
         rendered = render(progress)
@@ -203,12 +210,9 @@ def _main() -> int:
         detail = redact(f"work/agent завершился с `{conclusion or 'unknown'}`" + (
             f": {reason[:800]}" if reason else ""
         ))
-        api(
-            "POST",
-            f"/repos/{core_repo}/issues/{issue}/comments",
-            token,
-            {"body": f"## Harness: агент не дал патч\n\n{detail}\n\nRun: {run.get('html_url')}"},
-        )
+        # Действие — изменение комментария: один живой progress-комментарий
+        # обновляется на месте. Отдельный failure-комментарий каждый раз
+        # создавал дубли и оставлял issue без внятного диагноза.
         api("DELETE", f"/repos/{core_repo}/issues/{issue}/labels/harness%3Aactive", token)
         api(
             "POST",

@@ -112,6 +112,9 @@ jobs:
             --verify-json "$VERIFY_JSON"
 
       - name: Report agent started
+        # Наблюдаемость не должна блокировать саму модель: при сбое API
+        # прогресс-комментарий обновится позже из notify.
+        continue-on-error: true
         env:
           GH_TOKEN: ${{ steps.issue-token.outputs.token }}
           ISSUE_REPO: ${{ inputs.issue_repo }}
@@ -159,6 +162,10 @@ jobs:
       - name: Gitleaks scan workspace
         if: always()
         run: |
+          if [[ ! -d "$PWD/workspace" ]]; then
+            echo "::warning::workspace отсутствует — gitleaks пропущен"
+            exit 0
+          fi
           gitleaks detect --source "$PWD/workspace" --no-git --redact --exit-code 1 \
             || (echo "::error::Gitleaks found secrets in workspace" && exit 1)
 
