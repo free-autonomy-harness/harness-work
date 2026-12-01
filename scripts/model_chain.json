@@ -1,21 +1,21 @@
 [
   {
-    "name": "nemotron-ultra-nvidia",
+    "name": "nemotron-super-vl-nvidia",
     "provider": "nvidia",
-    "model": "nvidia/nemotron-3-ultra-550b-a55b",
+    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 1800,
+    "timeout_seconds": 1200,
     "subagent": {
       "enabled": true,
       "model": "nvidia/nemotron-3-ultra-550b-a55b"
     }
   },
   {
-    "name": "nemotron-super-vl-nvidia",
+    "name": "nemotron-ultra-nvidia",
     "provider": "nvidia",
-    "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "model": "nvidia/nemotron-3-ultra-550b-a55b",
     "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 1200,
+    "timeout_seconds": 1800,
     "subagent": {
       "enabled": true,
       "model": "nvidia/nemotron-3-ultra-550b-a55b"

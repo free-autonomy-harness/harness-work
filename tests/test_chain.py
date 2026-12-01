@@ -32,9 +32,9 @@ class ChainTest(unittest.TestCase):
         nvidia_routes = [r for r in chain if r["provider"] == "nvidia"]
         self.assertEqual(len(nvidia_routes), 2)
         self.assertEqual({r["key_env"] for r in chain}, {"NVIDIA_API_KEY"})
-        # Check order: Ultra -> SuperVL (GLM removed)
-        self.assertEqual(chain[0]["name"], "nemotron-ultra-nvidia")
-        self.assertEqual(chain[1]["name"], "nemotron-super-vl-nvidia")
+        # Порядок прогона: SuperVL -> Ultra (GLM удалён, ультра теперь fallback).
+        self.assertEqual(chain[0]["name"], "nemotron-super-vl-nvidia")
+        self.assertEqual(chain[1]["name"], "nemotron-ultra-nvidia")
 
     def test_nvidia_allowed_models(self) -> None:
         allowed = run_chain.ALLOWED_NVIDIA_MODELS
