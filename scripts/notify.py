@@ -65,48 +65,101 @@ def parse_run_name(name: str) -> tuple[str | None, int | None]:
     return match.group(1), int(match.group(2))
 
 
+STATE_MARKER = "<!-- harness-state v1 -->"
+
+
+def fetch_comments(token: str, repo: str, issue: int) -> list[dict[str, Any]]:
+    comments: list[dict[str, Any]] = []
+    page = 1
+    max_pages = 10
+    while page <= max_pages:
+        batch = api(
+            "GET",
+            f"/repos/{repo}/issues/{issue}/comments?per_page=100&page={page}",
+            token,
+        ) or []
+        comments.extend(batch)
+        if len(batch) < 100:
+            break
+        page += 1
+    if page > max_pages:
+        print("[progress] reached max pages, some comments may be missed", file=sys.stderr)
+    return comments
+
+
+def load_marked(
+    comments: list[dict[str, Any]], marker: str
+) -> tuple[dict[str, Any], int | None]:
+    """Последний комментарий бота с маркером -> (JSON, id)."""
+    bot = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or "free-autonomy-harness-bot[bot]"
+    for comment in reversed(comments):
+        author = str((comment.get("user") or {}).get("login") or "")
+        if bot and author != bot:
+            continue
+        body = str(comment.get("body") or "")
+        if marker not in body:
+            continue
+        payload = body.split(marker, 1)[1].strip()
+        match = re.search(r"```json\s*(.*?)\s*```", payload, re.DOTALL)
+        if match:
+            try:
+                parsed = json.loads(match.group(1).strip())
+                if isinstance(parsed, dict):
+                    return parsed, int(comment["id"])
+            except json.JSONDecodeError:
+                pass
+        return {}, int(comment["id"])
+    return {}, None
+
+
+def render_state(state: dict[str, Any]) -> str:
+    lines = ["## Harness: состояние итерации", ""]
+    if state.get("iteration") is not None:
+        lines.append(f"- Итерация: **{state['iteration']}** / 7")
+    if state.get("finished") is not None:
+        done = "да ✅" if str(state.get("finished")).lower() in {"1", "true", "yes"} else "нет — работа продолжается"
+        lines.append(f"- Завершено: **{done}**")
+    plan = state.get("plan")
+    if isinstance(plan, list) and plan:
+        lines += ["", "План:"] + [f"{i}. {step}" for i, step in enumerate(plan, 1)]
+    for key, label in (("summary", "Сделано"), ("next", "Следующий шаг")):
+        value = str(state.get(key) or "").strip()
+        if value:
+            lines.append(f"\n{label}: {value}")
+    return (
+        "\n".join(lines)
+        + "\n\n"
+        + STATE_MARKER
+        + "\n```json\n"
+        + json.dumps(state, indent=2, ensure_ascii=False)
+        + "\n```\n"
+    )
+
+
+def update_state(token: str, repo: str, issue: int, updates: dict[str, Any]) -> None:
+    """Обновить состояние/план в том же комментарии (PATCH), не создавая новый."""
+    try:
+        comments = fetch_comments(token, repo, issue)
+        state, comment_id = load_marked(comments, STATE_MARKER)
+        state.update(updates)
+        state.setdefault("iteration", 1)
+        state.setdefault("finished", False)
+        state.setdefault("plan", [])
+        body = render_state(state)
+        if comment_id is not None:
+            api("PATCH", f"/repos/{repo}/issues/comments/{comment_id}", token, {"body": body})
+        else:
+            api("POST", f"/repos/{repo}/issues/{issue}/comments", token, {"body": body})
+    except Exception as exc:  # noqa: BLE001
+        print(f"[state] cannot update issue: {exc}", file=sys.stderr)
+
+
 def update_progress(
     token: str, repo: str, issue: int, stage: str, state: str, detail: str, url: str = ""
 ) -> None:
     try:
-        bot = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or "free-autonomy-harness-bot[bot]"
-        comments: list[dict[str, Any]] = []
-        page = 1
-        max_pages = 10  # Limit to 10 pages to avoid excessive API calls
-        while page <= max_pages:
-            batch = api(
-                "GET",
-                f"/repos/{repo}/issues/{issue}/comments?per_page=100&page={page}",
-                token,
-            ) or []
-            comments.extend(batch)
-            if len(batch) < 100:
-                break
-            page += 1
-        if page > max_pages:
-            print(f"[progress] Warning: reached max pages ({max_pages}), some comments may be missed", file=sys.stderr)
-        progress: dict[str, Any] = {}
-        comment_id: int | None = None
-        for comment in reversed(comments):
-            author = str((comment.get("user") or {}).get("login") or "")
-            if bot and author != bot:
-                continue
-            body = str(comment.get("body") or "")
-            if MARKER not in body:
-                continue
-            payload = body.split(MARKER, 1)[1].strip()
-            if payload.startswith("```"):
-                payload = payload.split("```")[1].strip()
-            start, end = payload.find("{"), payload.rfind("}")
-            if start >= 0 and end > start:
-                try:
-                    parsed = json.loads(payload[start : end + 1])
-                    if isinstance(parsed, dict):
-                        progress = parsed
-                except json.JSONDecodeError:
-                    pass
-            comment_id = int(comment["id"])
-            break
+        comments = fetch_comments(token, repo, issue)
+        progress, comment_id = load_marked(comments, MARKER)
         server = os.environ.get("GITHUB_SERVER_URL", "https://github.com").rstrip("/")
         run_url = (
             f"{server}/{os.environ.get('GITHUB_REPOSITORY', '')}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
@@ -157,6 +210,16 @@ def main() -> int:
                     agent_url = str(run.get("html_url") or "")
                     detail = redact(f"{type(exc).__name__}: {exc}")[:300]
                     update_progress(token, core_repo, issue, "agent", "failed", detail, url=agent_url)
+                    update_state(
+                        token,
+                        core_repo,
+                        issue,
+                        {
+                            "finished": False,
+                            "summary": detail,
+                            "next": "Исправить ошибку notify и повторить прогон.",
+                        },
+                    )
         except Exception:
             pass
         return 0
@@ -221,6 +284,18 @@ def _main() -> int:
             {"labels": ["harness:failed"]},
         )
         update_progress(token, core_repo, issue, "agent", "failed", detail[:300], url=agent_url)
+        # Состояние обязано остаться в issue и при провале: иначе задача
+        # «пустая», план не виден, а восстановление требует ручного действия.
+        update_state(
+            token,
+            core_repo,
+            issue,
+            {
+                "finished": False,
+                "summary": detail[:600],
+                "next": "Устранить причину падения и вернуть задачу в очередь (`harness:task`).",
+            },
+        )
         print(f"agent failed, publish skipped: {detail}")
         return 0
 

@@ -40,7 +40,7 @@ class NotifyTest(unittest.TestCase):
                 ),
                 encoding="utf-8",
             )
-            calls: list[tuple[str, str]] = []
+            calls: list[tuple[str, str, dict | None]] = []
             existing = {
                 "id": 123,
                 "user": {"login": BOT},
@@ -48,7 +48,7 @@ class NotifyTest(unittest.TestCase):
             }
 
             def fake_api(method: str, path: str, token: str, data: dict | None = None):
-                calls.append((method, path))
+                calls.append((method, path, data))
                 if method == "GET" and "/comments?" in path:
                     return [existing]
                 return None
@@ -66,11 +66,78 @@ class NotifyTest(unittest.TestCase):
             ):
                 self.assertEqual(notify.main(), 0)
 
-            self.assertIn(("PATCH", "/repos/o/harness-core/issues/comments/123"), calls)
-            self.assertIn(("DELETE", "/repos/o/harness-core/issues/10/labels/harness%3Aactive"), calls)
-            self.assertIn(("POST", "/repos/o/harness-core/issues/10/labels"), calls)
-            posted_issues = [p for m, p in calls if m == "POST" and p.endswith("/comments")]
-            self.assertEqual(posted_issues, [], "лишний комментарий при провале")
+            paths = [(m, p) for m, p, _ in calls]
+            self.assertIn(("PATCH", "/repos/o/harness-core/issues/comments/123"), paths)
+            self.assertIn(("DELETE", "/repos/o/harness-core/issues/10/labels/harness%3Aactive"), paths)
+            self.assertIn(("POST", "/repos/o/harness-core/issues/10/labels"), paths)
+            # Никакого отдельного «агент не дал патч»: только состояние/план.
+            posted = [d for m, p, d in calls if m == "POST" and p.endswith("/comments")]
+            self.assertTrue(posted)
+            self.assertTrue(all(notify.STATE_MARKER in str(d.get("body")) for d in posted))
+
+    def test_failure_updates_existing_state_comment(self) -> None:
+        """Если state уже есть, его редактируем, а не создаём второй."""
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            artifact = tmp_path / "artifact"
+            artifact.mkdir()
+            event_path = tmp_path / "event.json"
+            event_path.write_text(
+                json.dumps(
+                    {
+                        "workflow_run": {
+                            "id": 1,
+                            "name": "agent sandbox issue-10",
+                            "conclusion": "failure",
+                            "html_url": "https://example.test/run",
+                            "repository": {"full_name": "o/harness-work"},
+                        }
+                    }
+                ),
+                encoding="utf-8",
+            )
+            calls: list[tuple[str, str, dict | None]] = []
+            existing = [
+                {
+                    "id": 9,
+                    "user": {"login": BOT},
+                    "body": "text\n\n" + notify.MARKER + "\n```json\n{\"agent\":{}}\n```\n",
+                },
+                {
+                    "id": 10,
+                    "user": {"login": BOT},
+                    "body": (
+                        "text\n\n"
+                        + notify.STATE_MARKER
+                        + "\n```json\n{\"iteration\":1,\"finished\":false,\"plan\":[\"шаг\"]}\n```\n"
+                    ),
+                },
+            ]
+
+            def fake_api(method: str, path: str, token: str, data: dict | None = None):
+                calls.append((method, path, data))
+                if method == "GET" and "/comments?" in path:
+                    return existing
+                return None
+
+            env = {
+                "GH_TOKEN": "x" * 12,
+                "CORE_REPO": "o/harness-core",
+                "WORK_REPO": "o/harness-work",
+                "ARTIFACT_DIR": str(artifact),
+                "GITHUB_EVENT_PATH": str(event_path),
+                "HARNESS_BOT_LOGIN": BOT,
+            }
+            with mock.patch.object(notify, "api", side_effect=fake_api), mock.patch.dict(
+                os.environ, env, clear=False
+            ):
+                notify.main()
+            patched = [p for m, p, _ in calls if m == "PATCH"]
+            self.assertIn("/repos/o/harness-core/issues/comments/10", patched)
+            self.assertNotIn(
+                "/repos/o/harness-core/issues/comments",
+                [p for m, p, _ in calls if m == "POST"],
+            )
 
     def test_scripts_import_in_script_mode(self) -> None:
         """CI запускает `python scripts/x.py`: корень репозитория не в sys.path."""
