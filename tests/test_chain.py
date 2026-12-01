@@ -214,6 +214,39 @@ class ChainTest(unittest.TestCase):
         self.assertEqual(available[0]["name"], "route1")
         self.assertEqual(available[1]["name"], "route2")
 
+    def test_run_route_redacts_secret_with_keyword_arg(self) -> None:
+        """redact(extra_secrets=...) — позиционный вызов падал TypeError в прогоне."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            route = {
+                "name": "r",
+                "provider": "nvidia",
+                "model": "m",
+                "key_env": "NVIDIA_API_KEY",
+            }
+            key = "secret-key-123456"
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": key}, clear=False), mock.patch.object(
+                run_chain, "reset_workspace"
+            ), mock.patch.object(run_chain.subprocess, "run") as proc:
+                proc.return_value = subprocess.CompletedProcess(
+                    args=[], returncode=1, stdout="", stderr=f"oops {key}"
+                )
+                attempt = run_chain.run_route(
+                    route,
+                    prompt="p",
+                    base=root / "base",
+                    workspace=root / "ws",
+                    out_dir=out,
+                    timeout=10,
+                    image="img",
+                )
+            self.assertEqual(attempt["exit"], 1)
+            body = (out / "route-r.log").read_text(encoding="utf-8")
+            self.assertNotIn(key, body)
+            self.assertIn("***", body)
+
     def test_partial_disabled_routes(self) -> None:
         # Test that partial disabled routes still work
         chain = [

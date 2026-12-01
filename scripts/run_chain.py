@@ -379,13 +379,18 @@ def run_route(
         proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
         duration = round(time.monotonic() - started, 2)
         output = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
-        log_path.write_text(redact(output, env_values.values()), encoding="utf-8")
+        log_path.write_text(
+            redact(output, extra_secrets=list(env_values.values())), encoding="utf-8"
+        )
         if proc.returncode != 0:
             return {
                 "route": route["name"],
                 "exit": proc.returncode,
                 "duration_s": duration,
-                "error": f"exit {proc.returncode}: {redact(proc.stderr[-2000:], env_values.values())}",
+                "error": (
+                    f"exit {proc.returncode}: "
+                    f"{redact(proc.stderr[-2000:], extra_secrets=list(env_values.values()))}"
+                ),
             }
         return {"route": route["name"], "exit": 0, "duration_s": duration, "error": None}
     except subprocess.TimeoutExpired as exc:
@@ -397,7 +402,10 @@ def run_route(
         if isinstance(err, bytes):
             err = err.decode("utf-8", "replace")
         log_path.write_text(
-            redact(f"timeout after {timeout}s\n{out}\n{err}", env_values.values()),
+            redact(
+                f"timeout after {timeout}s\n{out}\n{err}",
+                extra_secrets=list(env_values.values()),
+            ),
             encoding="utf-8",
         )
         return {
