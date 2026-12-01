@@ -44,6 +44,10 @@ RSYNC_EXCLUDES = [
     "--exclude", "coverage/",
     "--exclude", ".next/",
     "--exclude", ".turbo/",
+    # Файлы протокола сабагентов — служебные, не исходники таргета.
+    # Иначе response с текстом задачи может уехать в PR.
+    "--exclude", "harness-subagent-request.json",
+    "--exclude", "harness-subagent-response.json",
 ]
 
 ALLOWED_NVIDIA_MODELS = {
