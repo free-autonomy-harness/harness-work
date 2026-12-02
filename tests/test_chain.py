@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -516,6 +517,115 @@ class ChainTest(unittest.TestCase):
             meta = json.loads((out / "meta.json").read_text())
             self.assertIn("explore subagent failed", meta["attempts"][-1]["error"])
 
+    def test_all_routes_failed_but_work_survives_as_partial_patch(self) -> None:
+        """Цепочка не должна заканчиваться пустотой: правки упавшего маршрута
+        отдаются как частичный результат, чтобы publish увидел PR."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("do the task", encoding="utf-8")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([{
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_GLM53_FLASH,
+                "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
+            }]), encoding="utf-8")
+
+            def fake_run_route(route, **kwargs):
+                run_chain.reset_workspace(base, workspace)
+                (workspace / "README.md").write_text("half done\n", encoding="utf-8")
+                return {"route": route["name"], "exit": 1, "error": "Response remained truncated"}
+
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt_file),
+                "--base", str(base), "--workspace", str(workspace), "--out", str(out),
+                "--target", "sandbox", "--issue", "13", "--base-sha", "a" * 40,
+            ]
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+                run_chain, "preflight_route", return_value={"exit": 0, "error": None}
+            ), mock.patch.object(
+                run_chain, "call_orchestrated_subagent",
+                return_value={"status": "completed", "result": "findings"},
+            ), mock.patch.object(run_chain, "run_route", side_effect=fake_run_route):
+                self.assertEqual(run_chain._main(argv), 0)
+
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["status"], "partial")
+            self.assertTrue(meta["partial"])
+            self.assertIn("README.md", meta["files"])
+            self.assertTrue((out / "patch.diff").exists())
+            self.assertIn("half done", (out / "patch.diff").read_text(encoding="utf-8"))
+            # Частичный патч маршрута остаётся в артефакте отдельным файлом.
+            self.assertTrue((out / "patch-partial-only.patch").exists())
+
+    def test_failed_route_keeps_partial_patch_in_artifact(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            run_chain.reset_workspace(base, workspace)
+            (workspace / "README.md").write_text("partial\n", encoding="utf-8")
+            saved = run_chain.save_partial_patch(base, workspace, out, "mistral")
+            self.assertIsNotNone(saved)
+            assert saved is not None
+            self.assertEqual(saved["files"], ["README.md"])
+            self.assertTrue((out / "patch-partial-mistral.patch").exists())
+            # Пустой workspace частичным патчем не считается.
+            run_chain.reset_workspace(base, workspace)
+            self.assertIsNone(run_chain.save_partial_patch(base, workspace, out, "clean"))
+
+    def test_idle_route_is_killed_with_clear_reason(self) -> None:
+        """Watchdog по простою: контейнер без изменений файлов снимается."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            workspace = root / "workspace"
+            out = root / "out"
+            workspace.mkdir()
+            out.mkdir()
+            idle_state: dict = {}
+            with mock.patch.object(run_chain, "kill_container", return_value=True) as killer, \
+                    mock.patch.object(run_chain, "HEARTBEAT_SECONDS", 0.05), mock.patch.object(
+                        run_chain, "activity_snapshot",
+                        return_value={"last_activity": "2026-01-01T00:00:00+00:00", "last_activity_age_s": 999},
+                    ):
+                stop = run_chain.start_heartbeat(
+                    "route-x", workspace, out, 0.0,
+                    container_name="c1", idle_limit=1, idle_state=idle_state,
+                )
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not idle_state.get("killed"):
+                    time.sleep(0.05)
+                stop.set()
+            killer.assert_called_once_with("c1")
+            self.assertTrue(idle_state.get("killed"))
+            self.assertEqual(idle_state.get("age_s"), 999)
+
+    def test_notify_treats_partial_meta_as_publishable(self) -> None:
+        """partial → publish должен стартовать, а не «agent failed»."""
+        import notify
+
+        source = Path(notify.__file__).read_text(encoding="utf-8")
+        self.assertIn('meta_status not in ("success", "partial")', source)
+
     def test_review_rejection_removes_patch(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -553,6 +663,56 @@ class ChainTest(unittest.TestCase):
             self.assertFalse((out / "patch.diff").exists())
             meta = json.loads((out / "meta.json").read_text())
             self.assertIn("independent review rejected", meta["attempts"][-1]["error"])
+
+    def test_gate_rejected_patch_is_not_published_as_partial(self) -> None:
+        """Отклонённый ревью патч не должен утекать в publish как partial."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("do the task", encoding="utf-8")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([{
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_GLM53_FLASH,
+                "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
+            }]), encoding="utf-8")
+
+            def fake_run_route(route, **kwargs):
+                run_chain.reset_workspace(base, workspace)
+                (workspace / "README.md").write_text("rejected work\n", encoding="utf-8")
+                return {"route": route["name"], "exit": 0, "error": None}
+
+            def subagent(*args, **kwargs):
+                if kwargs["kind"] == "review":
+                    return {"status": "completed", "result": "FAIL: broken"}
+                return {"status": "completed", "result": "explore done"}
+
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt_file),
+                "--base", str(base), "--workspace", str(workspace), "--out", str(out),
+                "--target", "sandbox", "--issue", "13", "--base-sha", "a" * 40,
+            ]
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+                run_chain, "preflight_route", return_value={"exit": 0, "error": None}
+            ), mock.patch.object(
+                run_chain, "call_orchestrated_subagent", side_effect=subagent
+            ), mock.patch.object(
+                run_chain, "run_route", side_effect=fake_run_route
+            ):
+                self.assertEqual(run_chain._main(argv), 1)
+            self.assertFalse((out / "patch.diff").exists())
+            meta = json.loads((out / "meta.json").read_text())
+            self.assertEqual(meta["status"], "failed")
 
     def test_route_uses_structured_429_from_usage(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

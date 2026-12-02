@@ -47,6 +47,11 @@ PREFLIGHT_TIMEOUT_SECONDS = 300
 PREFLIGHT_PROMPT = "What is 2 + 2? Reply with only the number."
 PREFLIGHT_ONCE = Path(__file__).with_name("preflight_once.py")
 HEARTBEAT_SECONDS = 60
+# Маршрут, который дольше этого времени не меняет ни одного файла, считается
+# зависшим: контейнер убивается, цепочка идёт к следующему маршруту. Без
+# этого один «молчащий» маршрут съедал почти час (в прогоне #13: два маршрута
+# по 59 минут без единой строки вывода).
+ROUTE_IDLE_SECONDS = int(os.environ.get("HARNESS_ROUTE_IDLE_SECONDS", "1200"))
 HANDOFF_STATE_CHARS = 6000
 HANDOFF_LOG_CHARS = 2000
 HANDOFF_RESERVE_SECONDS = 60
@@ -225,15 +230,59 @@ def activity_snapshot(workspace: Path, out_dir: Path) -> dict[str, Any]:
     }
 
 
-def start_heartbeat(route_name: str, workspace: Path, out_dir: Path, started: float) -> threading.Event:
+def kill_container(container_name: str) -> bool:
+    """Снять контейнер маршрута. True — контейнер существовал и снят."""
+    if not container_name:
+        return False
+    proc = subprocess.run(
+        ["docker", "rm", "-f", container_name],
+        text=True,
+        capture_output=True,
+    )
+    return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+def start_heartbeat(
+    route_name: str,
+    workspace: Path,
+    out_dir: Path,
+    started: float,
+    *,
+    container_name: str = "",
+    idle_limit: int = 0,
+    idle_state: dict[str, Any] | None = None,
+) -> threading.Event:
+    """Heartbeat маршрута + watchdog по простою.
+
+    `idle_state` заполняется, если контейнер убит из-за отсутствия прогресса:
+    вызывающий код превращает это в понятную причину падения, а не в
+    «exit 137».
+    """
     stop = threading.Event()
 
     def heartbeat() -> None:
         while not stop.wait(HEARTBEAT_SECONDS):
             activity = activity_snapshot(workspace, out_dir)
+            age = float(activity["last_activity_age_s"])
             log(
                 f"route {route_name} heartbeat elapsed={round(time.monotonic() - started)}s "
                 f"last_activity={activity['last_activity']} age={activity['last_activity_age_s']}s"
+            )
+            if not idle_limit or not container_name:
+                continue
+            if idle_state is not None and idle_state.get("killed"):
+                continue
+            if age < idle_limit:
+                continue
+            if not kill_container(container_name):
+                # Контейнера ещё нет (идёт pull образа) — ждём следующего тика.
+                continue
+            if idle_state is not None:
+                idle_state["killed"] = True
+                idle_state["age_s"] = round(age, 1)
+            log(
+                f"route {route_name} idle for {round(age)}s "
+                f"(limit {idle_limit}s) — container killed"
             )
 
     threading.Thread(target=heartbeat, name=f"heartbeat-{route_name}", daemon=True).start()
@@ -530,7 +579,16 @@ def run_route(
     container_name = f"harness-{uuid.uuid4().hex[:12]}"
     log_path = out_dir / f"route-{route['name']}.log"
     started = time.monotonic()
-    heartbeat_stop = start_heartbeat(str(route["name"]), workspace, out_dir, started)
+    idle_state: dict[str, Any] = {}
+    heartbeat_stop = start_heartbeat(
+        str(route["name"]),
+        workspace,
+        out_dir,
+        started,
+        container_name=container_name,
+        idle_limit=ROUTE_IDLE_SECONDS,
+        idle_state=idle_state,
+    )
     try:
         cmd = docker_command(
             route,
@@ -550,18 +608,26 @@ def run_route(
         if proc.returncode != 0:
             usage = read_route_usage(out_dir, str(route["name"]))
             failure = str(usage.get("failure") or "").strip()
-            error = (
-                f"exit {proc.returncode}: {failure}"
-                if failure else
-                f"exit {proc.returncode}: "
-                f"{redact(proc.stderr[-1000:], extra_secrets=list(env_values.values()))}"
-            )
+            if idle_state.get("killed"):
+                # Контейнер снят по простою: причина важнее кода возврата.
+                error = (
+                    f"no progress for {idle_state.get('age_s')}s "
+                    f"(idle limit {ROUTE_IDLE_SECONDS}s), container killed"
+                )
+            else:
+                error = (
+                    f"exit {proc.returncode}: {failure}"
+                    if failure else
+                    f"exit {proc.returncode}: "
+                    f"{redact(proc.stderr[-1000:], extra_secrets=list(env_values.values()))}"
+                )
             return {
                 **activity_snapshot(workspace, out_dir),
                 **usage,
                 "route": route["name"],
                 "exit": proc.returncode,
                 "duration_s": duration,
+                "idle_killed": bool(idle_state.get("killed")),
                 "error": error,
             }
         return {
@@ -592,6 +658,7 @@ def run_route(
             "route": route["name"],
             "exit": None,
             "duration_s": round(time.monotonic() - started, 2),
+            "idle_killed": bool(idle_state.get("killed")),
             "error": f"timeout after {timeout}s",
         }
     except OSError as exc:
@@ -718,6 +785,26 @@ def orchestrator_prompt(entries: list[dict[str, Any]], *, kinds: tuple[str, ...]
             continue
         parts.append(f"[{entry['type']}]\n{str(entry.get('result') or '')[:SUBAGENT_RESULT_CHARS]}")
     return "\n\n".join(parts)
+
+
+def save_partial_patch(base: Path, workspace: Path, out_dir: Path, route_name: str) -> dict[str, Any] | None:
+    """Сохранить незавершённые правки маршрута отдельным файлом.
+
+    Раньше они просто исчезали: маршрут, оборвавшийся на середине (обрыв
+    ответа модели, kill по простою), терял всё сделанное. В прогоне #13
+    mistral отработал 58 минут и потерял почти готовый `api/chat.ts`.
+    """
+    if not workspace.exists():
+        return None
+    out = out_dir / f"patch-partial-{route_name}.patch"
+    try:
+        _, files = make_patch(base, workspace, out)
+    except ChainError:
+        return None
+    if not files:
+        out.unlink(missing_ok=True)
+        return None
+    return {"path": out.name, "files": files}
 
 
 def build_handoff(
@@ -903,6 +990,10 @@ def _main(argv: list[str] | None = None) -> int:
         disabled = set()
     elif len(available_routes) < len(chain):
         log(f"WARNING: {len(chain) - len(available_routes)} route(s) disabled by smoke gate: {', '.join(disabled)}")
+    # Патч, который отклонил гейт (verify/review), публиковать нельзя:
+    # отличаем это от «модель не успела доделать» — такой результат отдаём
+    # как частичный.
+    gate_rejected = False
     for index, route in enumerate(available_routes):
         log(f"try {route['name']} ({route['provider']}/{route['model']})")
         try:
@@ -999,6 +1090,17 @@ def _main(argv: list[str] | None = None) -> int:
         attempt.setdefault("model", route["model"])
         attempts.append(attempt)
         if attempt.get("exit") != 0:
+            # Правки упавшего маршрута не выбрасываем: они лежат в workspace
+            # (следующий маршрут продолжит с них), а отдельным патчем остаются
+            # в артефакте для диагностики.
+            partial = save_partial_patch(base, workspace, out_dir, str(route["name"]))
+            if partial:
+                attempt["partial_patch"] = partial["path"]
+                attempt["partial_files"] = partial["files"]
+                log(
+                    f"route {route['name']} left partial work: "
+                    f"{len(partial['files'])} file(s) -> {partial['path']}"
+                )
             patch_path.unlink(missing_ok=True)
             log(f"route {route['name']} failed: {attempt.get('error')}")
             continue
@@ -1015,6 +1117,7 @@ def _main(argv: list[str] | None = None) -> int:
                 check_results = verify_patch(base, workspace, verify_checks, args.target, patch=patch_path)
             except ChainError as exc:
                 attempt["error"] = str(exc)
+                gate_rejected = True
                 patch_path.unlink(missing_ok=True)
                 log(f"route {route['name']} could not be verified: {exc}")
                 continue
@@ -1025,6 +1128,7 @@ def _main(argv: list[str] | None = None) -> int:
                     f"{c['name']}: {c.get('error') or 'exit!=0'}" for c in failed
                 )
                 attempt["error"] = f"verify failed: {detail}"
+                gate_rejected = True
                 log(f"route {route['name']} rejected by verify: {detail}")
                 # Патч отклонён: не оставляем его в артефакте для publish.
                 patch_path.unlink(missing_ok=True)
@@ -1054,6 +1158,7 @@ def _main(argv: list[str] | None = None) -> int:
                 "independent review rejected patch: "
                 + (review.get("error") or review_text[:500] or "no PASS verdict")
             )
+            gate_rejected = True
             patch_path.unlink(missing_ok=True)
             log(attempt["error"])
             continue
@@ -1080,12 +1185,55 @@ def _main(argv: list[str] | None = None) -> int:
     meta["status"] = "failed"
     meta["error"] = "all routes failed"
     meta["subagents"] = load_subagent_stats(out_dir)
-    patch_path.unlink(missing_ok=True)
     if workspace.exists():
         try:
             build_handoff(base, workspace, out_dir, attempts)
         except ChainError:
             pass
+
+    # Ни один маршрут не завершился, но правки в workspace есть: отдаём их как
+    # частичный результат. Раньше цепочка заканчивалась пустотой (3+ часа
+    # работы — и ноль артефактов), теперь publish увидит PR и человек сможет
+    # продолжить или откатить. Решение о мерже всё равно за гейтами.
+    #
+    # Исключение: если работу отклонил гейт (verify/review), публиковать её
+    # нельзя — иначе обошли бы ревью. Частичный результат честно остаётся
+    # только в артефакте (patch-partial-*.patch) для разбора.
+    if gate_rejected:
+        patch_path.unlink(missing_ok=True)
+        (out_dir / "meta.json").write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        log("all routes failed and patch was rejected by gate — nothing to publish")
+        return 1
+
+    partial = save_partial_patch(base, workspace, out_dir, "final")
+    if partial:
+        try:
+            shutil.copyfile(out_dir / partial["path"], patch_path)
+        except OSError:
+            partial = None
+    if partial:
+        meta.update(
+            {
+                "status": "partial",
+                "partial": True,
+                "files": partial["files"],
+                "patch_sha256": sha256(patch_path),
+                "error": "all routes failed; partial work preserved",
+            }
+        )
+        meta["subagents"] = load_subagent_stats(out_dir)
+        (out_dir / "meta.json").write_text(
+            json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        log(
+            f"all routes failed, but partial work preserved "
+            f"({len(partial['files'])} file(s)) — publish will try it"
+        )
+        return 0
+
+    patch_path.unlink(missing_ok=True)
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     log("all routes failed")
     return 1

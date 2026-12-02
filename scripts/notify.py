@@ -372,7 +372,12 @@ def _main() -> int:
     # Ссылка именно на агента, а не на сам workflow_run notify.
     agent_url = str(run.get("html_url") or "")
     conclusion = str(run.get("conclusion") or "")
-    failed = conclusion != "success" or (meta is not None and meta.get("status") != "success")
+    meta_status = str((meta or {}).get("status") or "")
+    # partial — маршруты не завершились, но правки сохранены и патч отдан:
+    # это не «успех», но и не пустота, публикацию запускать надо.
+    failed = conclusion != "success" or (
+        meta is not None and meta_status not in ("success", "partial")
+    )
     subagents = (meta or {}).get("subagents") or {}
     if not isinstance(subagents, dict):
         subagents = {}
@@ -430,6 +435,8 @@ def _main() -> int:
     model = str((meta or {}).get("model") or "unknown")
     attempt_items = (meta or {}).get("attempts") or []
     main_attempts = sum(1 for item in attempt_items if item.get("kind") != "preflight")
+    partial = meta_status == "partial"
+    partial_files = (meta or {}).get("files") or []
     update_progress(
         token,
         core_repo,
@@ -438,7 +445,8 @@ def _main() -> int:
         "done",
         f"route={route}, model={model}, "
         f"attempts={main_attempts}, subagents={sub_calls}"
-        + (f", маршруты: {chain_summary}" if chain_summary else ""),
+        + (f", маршруты: {chain_summary}" if chain_summary else "")
+        + (f", частичный результат: {len(partial_files)} file(s)" if partial else ""),
         url=agent_url,
     )
     update_state(
@@ -449,12 +457,24 @@ def _main() -> int:
             "run_id": str(run_id),
             "work_run_url": agent_url,
             "publish_run_url": "",
-            "summary": chain_summary or f"success via {route}",
+            "summary": (
+                (chain_summary + " (частичный результат)")
+                if partial and chain_summary
+                else (chain_summary or f"success via {route}")
+            ),
             "route_diagnostics": diagnostics,
             "subagents": {**subagents, "calls": sub_calls},
         },
     )
-    update_progress(token, core_repo, issue, "patch", "done", "патч собран", url=agent_url)
+    update_progress(
+        token,
+        core_repo,
+        issue,
+        "patch",
+        "done",
+        "патч собран" if not partial else "патч собран (частичный результат)",
+        url=agent_url,
+    )
     update_progress(
         token, core_repo, issue, "verify", "running", "guard и verify target", url=agent_url
     )
