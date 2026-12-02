@@ -35,8 +35,11 @@ fi
 # /init is bypassed by --entrypoint, so run the image's stage2 hook directly
 # (exactly like entrypoint-dispatch.sh does for non-PID-1 runtimes). Otherwise
 # HERMES_UID/HERMES_GID are not applied and Hermes cannot write to /workspace.
+# Вывод stage2 уходит в stderr: stdout принадлежит Hermes, иначе в stdout
+# агента попадает шум установки («Changing hermes UID», «Syncing bundled
+# skills») и финальный ответ модели тонет в нём.
 export PATH="/command:/package/admin/s6/command:${PATH}"
-/opt/hermes/docker/stage2-hook.sh
+/opt/hermes/docker/stage2-hook.sh >&2
 
 # Allowed domains per provider (resolved to IPs at runtime)
 declare -A ALLOWED_DOMAINS=(

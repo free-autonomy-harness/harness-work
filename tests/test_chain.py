@@ -253,6 +253,41 @@ class ChainTest(unittest.TestCase):
             self.assertTrue((out / "route-r-answer.md").exists())
             self.assertIn("the final answer", (out / "route-r-answer.md").read_text())
 
+    def test_transcript_mode_checked_once_per_image(self) -> None:
+        """Образ без stream-json: проверка один раз, дальше сразу legacy."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout="OK", stderr="",
+                )
+
+            def do_run() -> dict:
+                with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                        mock.patch.object(run_chain, "reset_workspace"), \
+                        mock.patch.object(run_chain.subprocess, "run", side_effect=fake_run):
+                    return run_chain.run_route(
+                        route, prompt="p", base=root / "base", workspace=root / "ws",
+                        out_dir=out, timeout=10, image="img",
+                    )
+
+            do_run()
+            first = len(calls)
+            self.assertEqual(first, 2)  # transcript + legacy
+            do_run()
+            # Второй маршрут: transcript уже помечен как неподдерживаемый.
+            self.assertEqual(len(calls) - first, 1)
+            self.assertIn("-z", calls[-1])
+            marker = run_chain.transcript_marker("img", out)
+            self.assertTrue(marker.exists())
+            self.assertFalse(run_chain.transcript_supported("img", out))
+
     def test_signal_hint_names_terminating_signal(self) -> None:
         self.assertIn("SIGTERM", run_chain.signal_hint(143))
         self.assertIn("SIGKILL", run_chain.signal_hint(137))

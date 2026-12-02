@@ -489,6 +489,40 @@ def read_route_usage(out_dir: Path, route_name: str) -> dict[str, Any]:
     }
 
 
+def transcript_marker(image: str, out_dir: Path) -> Path:
+    """Файл-маркер: умеет ли этот образ stream-json.
+
+    Проверка стоит один раз на образ, а не на каждый маршрут: неподдерживаемый
+    режим тратит ~20 с на заведомо падающий запуск.
+    """
+    digest = image.split("@")[-1][:16] or "default"
+    return out_dir / f".hermes-transcript-{digest}.json"
+
+
+def transcript_supported(image: str, out_dir: Path) -> bool:
+    """False, если образ уже показал, что stream-json не поддерживает."""
+    path = transcript_marker(image, out_dir)
+    if not path.exists():
+        return True
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return True
+    return bool(data.get("supported"))
+
+
+def mark_transcript_unsupported(image: str, out_dir: Path, detail: str) -> None:
+    path = transcript_marker(image, out_dir)
+    try:
+        path.write_text(
+            json.dumps({"supported": False, "detail": detail[:500]}, ensure_ascii=False)
+            + "\n",
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+
+
 def parse_stream_json(stdout: str) -> list[dict[str, Any]]:
     """Разобрать JSONL-транскрипт Hermes (`--format stream-json`).
 
@@ -766,7 +800,11 @@ def run_route(
         proc = None
         events: list[dict[str, Any]] = []
         summary = ""
+        transcript_error = ""
+        use_transcript = transcript_supported(image, out_dir)
         for attempt_mode in ("transcript", "legacy"):
+            if attempt_mode == "transcript" and not use_transcript:
+                continue
             cmd = docker_command(
                 route,
                 prompt=prompt,
@@ -794,11 +832,19 @@ def run_route(
                 break
             # Ни одного JSONL-события: образ не умеет stream-json (или Hermes
             # не стартовал). Если бы агент стартовал, пришёл бы system/init.
-            # Откат на `-z`, чтобы не потерять финальный ответ маршрута.
-            log(
-                f"route {route['name']}: no transcript events "
-                f"(exit {proc.returncode}), retrying with legacy -z"
+            transcript_error = (
+                f"transcript mode failed (exit {proc.returncode}): "
+                f"{redact(proc.stderr[-500:], extra_secrets=secrets)}"
             )
+            try:
+                (out_dir / f"route-{route['name']}-transcript-failed.log").write_text(
+                    redact(proc.stdout + "\n" + proc.stderr, extra_secrets=secrets),
+                    encoding="utf-8",
+                )
+            except OSError:
+                pass
+            mark_transcript_unsupported(image, out_dir, transcript_error)
+            log(f"route {route['name']}: {transcript_error}; retrying with legacy -z")
         assert proc is not None
         duration = round(time.monotonic() - started, 2)
         if proc.returncode != 0:
@@ -825,6 +871,7 @@ def run_route(
                 "duration_s": duration,
                 "idle_killed": bool(idle_state.get("killed")),
                 "transcript": summary[:2000],
+                "transcript_error": transcript_error,
                 "error": error,
             }
         return {
@@ -834,6 +881,7 @@ def run_route(
             "exit": 0,
             "duration_s": duration,
             "transcript": summary[:2000],
+            "transcript_error": transcript_error,
             "error": None,
         }
     except subprocess.TimeoutExpired as exc:
