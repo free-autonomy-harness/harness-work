@@ -518,7 +518,7 @@ def transcript_started(events: list[dict[str, Any]]) -> bool:
     )
 
 
-def summarize_transcript(events: list[dict[str, Any]]) -> str:
+def summarize_transcript(events: list[dict[str, Any]], *, stdout: str = "") -> str:
     """Человекочитаемая выжимка транскрипта: что модель делала и чем кончила."""
     lines: list[str] = []
     tools: list[str] = []
@@ -544,6 +544,9 @@ def summarize_transcript(events: list[dict[str, Any]]) -> str:
             answer = str(event.get("text") or "")
             result_error = str(event.get("error") or "")
             exit_code = event.get("exit_code")
+    if not answer and stdout.strip():
+        # Legacy-режим (`hermes -z`): на stdout только финальный ответ.
+        answer = stdout.strip()
     if tools:
         counts: dict[str, int] = {}
         for name in tools:
@@ -573,7 +576,7 @@ def write_route_outputs(
     secrets: list[str],
 ) -> str:
     """Записать транскрипт и читаемый лог маршрута. Вернуть выжимку."""
-    summary = summarize_transcript(events)
+    summary = summarize_transcript(events, stdout=stdout)
     jsonl_path = out_dir / f"route-{route_name}.jsonl"
     try:
         raw = redact(stdout, extra_secrets=secrets)
@@ -587,6 +590,9 @@ def write_route_outputs(
         if str(event.get("type")) == "result" and event.get("text"):
             answer = str(event.get("text"))
             break
+    if not answer and stdout.strip():
+        # Legacy-режим (`hermes -z`): stdout — это сам финальный ответ.
+        answer = stdout.strip()
     if answer:
         try:
             (out_dir / f"route-{route_name}-answer.md").write_text(

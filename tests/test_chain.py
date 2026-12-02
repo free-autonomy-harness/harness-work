@@ -234,6 +234,23 @@ class ChainTest(unittest.TestCase):
             self.assertIn("write_file", prompt)
             self.assertNotIn("docker noise only", prompt)
 
+    def test_legacy_mode_answer_is_not_lost(self) -> None:
+        """В legacy-режиме stdout — это финальный ответ, а не JSONL."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            summary = run_chain.write_route_outputs(
+                out, "r",
+                stdout="the final answer",
+                stderr="",
+                events=[],
+                secrets=[],
+            )
+            self.assertIn("the final answer", summary)
+            self.assertTrue((out / "route-r-answer.md").exists())
+            self.assertIn("the final answer", (out / "route-r-answer.md").read_text())
+
     def test_signal_hint_names_terminating_signal(self) -> None:
         self.assertIn("SIGTERM", run_chain.signal_hint(143))
         self.assertIn("SIGKILL", run_chain.signal_hint(137))
