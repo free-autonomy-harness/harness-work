@@ -61,92 +61,41 @@ Iteration: {{ITERATION}} / 7
 - Один патч = одна задача. Не делай несвязанных изменений.
 - Когда закончил, кратко перечисли изменённые файлы и как проверял.
 
-## Harness subagents (опционально, ускоряет работу)
+## Harness subagents
 
-Ты можешь делегировать подзадачи **harness-сабагентам** — они выполняются
-на выделенной NVIDIA-модели снаружи контейнера и имеют доступ
-к файловой системе репозитория. Используй их для:
-- Поиска файлов/символов по паттернам (`explore`)
-- Анализа кода, рефакторинга, написания тестов (`general`)
-- Проверки реализации перед коммитом
-- Любых задач, которые можно параллелить
+Harness сам запускает обязательный read-only **explore** до твоего вызова и
+независимый **review** итогового diff. Их результаты переданы в prompt/handoff.
+Ты обязан учесть их, а при необходимости вызвать дополнительных сабагентов для
+исследования кода, анализа и проверки. Не пытайся обойти обязательные этапы.
 
-### Протокол вызова
+Сабагенты получают только ограниченные repository evidence, а не свободный
+доступ к host. Не утверждай, что сабагент изменил файлы или запустил команду,
+если он вернул только текстовый анализ.
 
-1. **Напиши запрос** в файл `/workspace/harness-subagent-request.json`:
+### Протокол дополнительных вызовов
+
+1. Создай уникальный запрос в `.harness-subagents/<request-id>/request.json`
+   атомарно (tmp + rename):
 ```json
 {
-  "id": "req-001",
-  "type": "explore|general",
-  "task": "Что сделать (конкретно)",
-  "context": "Дополнительный контекст (опционально)",
-  "timeout_seconds": 120
+  "id": "req-<уникальный-id>",
+  "type": "explore|general|review",
+  "task": "Конкретная подзадача",
+  "context": "Ограниченный полезный контекст",
+  "timeout_seconds": null,
+  "route_id": "<HARNESS_ROUTE_ID>",
+  "deadline_epoch": "<HARNESS_ROUTE_DEADLINE>"
 }
 ```
-- `type`: `explore` — быстрый поиск/анализ кодовой базы; `general` — сложные многошаговые задачи.
-- `task`: Чёткая инструкция, что должен вернуть сабагент.
-- `context`: Любая полезная информация (файлы, ошибки, план).
-- `id`: Любая уникальная строка (например, `req-001`, `req-002`...).
-
-2. **Подожди ответа** — опрашивай `/workspace/harness-subagent-response.json` (polling каждые 0.5с).
-   Ответ придёт с тем же `id`:
-```json
-{
-  "id": "req-001",
-  "status": "completed|failed",
-  "result": "Текст результата сабагента",
-  "error": null
-}
-```
-
-3. **Удали файл ответа** после чтения (сабагент не увидит старый ответ).
-
-### Пример (псевдокод)
-
-```python
-import json, time, uuid
-from pathlib import Path
-
-WS = Path("/workspace")
-REQ = WS / "harness-subagent-request.json"
-RES = WS / "harness-subagent-response.json"
-
-def call_subagent(type_: str, task: str, context: str = "", timeout: int = 120) -> dict:
-    req_id = f"req-{uuid.uuid4().hex[:8]}"
-    REQ.write_text(json.dumps({
-        "id": req_id, "type": type_, "task": task,
-        "context": context, "timeout_seconds": timeout
-    }))
-    for _ in range(timeout * 2):  # 0.5s polling
-        if RES.exists():
-            resp = json.loads(RES.read_text())
-            RES.unlink()
-            return resp
-        time.sleep(0.5)
-    return {"id": req_id, "status": "failed", "error": "timeout"}
-
-# Использование:
-# files = call_subagent("explore", "Find all React components in src/", "Refactoring ChatWindow")
-# analysis = call_subagent("general", "Review ChatWindow.tsx for bugs", "Check streaming logic")
-```
-
-### Когда использовать
-
-| Ситуация | Тип | Пример task |
-|----------|-----|-------------|
-| Найти файлы/импорты/использование символа | `explore` | "Find all imports of `streamAssistant` in workspace" |
-| Проанализировать архитектуру/паттерны | `explore` | "List all React components and their props in src/components/" |
-| Рефакторинг/написание кода/исправление багов | `general` | "Fix the stale closure bug in ChatWindow.tsx line 45" |
-| Написать/проверить тесты | `general` | "Write unit tests for the new proxy config in vite.config.ts" |
-| Проверить соответствие требованиям | `general` | "Verify all accessibility requirements are met in ChatWindow" |
-
-### Ограничения
-
-- Сабагент **не имеет доступа к терминалу контейнера** (не может запускать команды в `/workspace`).
-- Сабагент **видит файловую систему репозитория** (может читать любые файлы).
-- Максимальное время ответа: `timeout_seconds` (по умолчанию 120с).
-- Не спамь запросами — один за другим, жди ответа.
-- Если сабагент недоступен (нет NVIDIA_API_KEY), файл запроса просто не будет обработан — работай без них.
+2. Жди `.harness-subagents/<request-id>/response.json`. Принимай response только
+   с тем же `id` и `route_id`. Не принимай ответы прошлых routes.
+3. После чтения удали response. Не перезаписывай чужие request/response каталоги.
+4. Не используй искусственный 120-секундный лимит. `timeout_seconds: null` означает
+   оставшееся время текущего main route. Все retries/fallback разделяют его.
+   При deadline верни полученный partial result и запиши его в `harness-state.json`,
+   чтобы следующая модель могла продолжить.
+5. Общее число последовательных вызовов не ограничено. Не создавай заведомо
+   бесполезные повторы и дожидайся ответа, пока не истёк route deadline.
 
 ---
 
@@ -170,4 +119,4 @@ def call_subagent(type_: str, task: str, context: str = "", timeout: int = 120) 
   `Done when` прошла. Core не станет мержить PR, пока `finished` не будет `true`.
 - Если в `summary` пишешь «всё готово», а в `next` остались незавершённые
   пункты — это противоречие. Либо доделай, либо оставь `finished: false`.
-- ограничение: максимум 7 итераций.
+- ограничение: максимум 7 итераций.{{MEMORY_SECTION}}

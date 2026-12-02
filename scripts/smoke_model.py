@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Smoke маршрута: --preflight через NVIDIA API, полный — через Hermes image."""
+"""Smoke маршрута: --preflight через NVIDIA API, полный/--deep — через Hermes image."""
 from __future__ import annotations
 
 import argparse
@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
+from typing import Any
 
 # smoke_model запускается как `python3 scripts/smoke_model.py`, поэтому
 # импортировать run_chain нужно как модуль пакета scripts (run_chain внутри
@@ -25,6 +26,36 @@ from scripts.run_chain import (  # noqa: E402
     validate_chain,
 )
 
+DEEP_SMOKE_FILE = "harness-smoke.txt"
+DEEP_SMOKE_MARKER = "harness-smoke-ok"
+DEEP_SMOKE_PROMPT = (
+    "Deep smoke of Hermes file tools. In the current workspace (/workspace): "
+    "1) read the existing file README.md; "
+    f"2) write a new file {DEEP_SMOKE_FILE} in the workspace root whose entire "
+    f"content is exactly one line: {DEEP_SMOKE_MARKER}; "
+    f"3) read {DEEP_SMOKE_FILE} back and verify its content; "
+    "4) reply with exactly: SMOKE-OK"
+)
+
+
+def deep_smoke_check(workspace: Path) -> dict[str, Any]:
+    """Независимо проверить small edit, а не верить только тексту модели."""
+    marker_path = workspace / DEEP_SMOKE_FILE
+    try:
+        content = marker_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        return {
+            "ok": False,
+            "file": DEEP_SMOKE_FILE,
+            "detail": f"cannot read {DEEP_SMOKE_FILE}: {exc}",
+        }
+    ok = content.strip() == DEEP_SMOKE_MARKER
+    return {
+        "ok": ok,
+        "file": DEEP_SMOKE_FILE,
+        "detail": "marker verified" if ok else f"unexpected content: {content[:120]!r}",
+    }
+
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -38,7 +69,14 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="быстрая API-проверка 2+2 (до --timeout сек), без Hermes и workspace",
     )
+    parser.add_argument(
+        "--deep",
+        action="store_true",
+        help="ручной Hermes file/tool smoke: read, small edit и независимый verify",
+    )
     args = parser.parse_args(argv)
+    if args.preflight and args.deep:
+        parser.error("--preflight and --deep are mutually exclusive")
 
     chain = json.loads(Path(args.chain).read_text(encoding="utf-8"))
     validate_chain(chain)
@@ -67,9 +105,12 @@ def main(argv: list[str] | None = None) -> int:
             # Полный Hermes smoke — тот же сценарий без --preflight.
             result = preflight_route(route, timeout=args.timeout)
         else:
+            # Быстрый preflight/check-models выше не меняется. Полный smoke без
+            # флагов остаётся текстовым; --deep дополнительно требует реальный
+            # read/small edit и проверяет marker на host-side, а не по ответу LLM.
             result = run_route(
                 dict(route),
-                prompt="Reply with exactly: OK",
+                prompt=DEEP_SMOKE_PROMPT if args.deep else "Reply with exactly: OK",
                 base=base,
                 workspace=workspace,
                 out_dir=out,
@@ -81,6 +122,12 @@ def main(argv: list[str] | None = None) -> int:
             if result.get("exit") == 0 and not text:
                 result["exit"] = 1
                 result["error"] = "empty model output"
+            if args.deep:
+                check = deep_smoke_check(workspace)
+                result["deep_smoke"] = check
+                if result.get("exit") == 0 and not check["ok"]:
+                    result["exit"] = 1
+                    result["error"] = f"deep smoke failed: {check['detail']}"
         if args.json_out:
             Path(args.json_out).write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(json.dumps(result, indent=2, ensure_ascii=False))

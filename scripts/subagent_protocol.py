@@ -1,79 +1,46 @@
 #!/usr/bin/env python3
-"""Harness subagent protocol: schema and utilities for Hermes↔Harness subagent communication.
-
-Hermes writes requests to `harness-subagent-request.json` in workspace.
-Harness monitor picks them up, executes OpenCode subagents, writes responses.
-"""
+"""Atomic Hermes↔Harness subagent queue with route/deadline isolation."""
 from __future__ import annotations
 
 import json
 import os
+import re
 import uuid
-from dataclasses import dataclass, asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any, Literal, Optional
+from typing import Literal, Optional
 
-REQUEST_FILE = "harness-subagent-request.json"
-RESPONSE_FILE = "harness-subagent-response.json"
-
-
-# --- Strict schema validation ---
-
-def validate_request(d: dict) -> None:
-    """Validate SubagentRequest schema. Raises ValueError on invalid data."""
-    required = {"id": str, "type": str, "task": str}
-    for field, typ in required.items():
-        if field not in d:
-            raise ValueError(f"Missing required field: {field}")
-        if not isinstance(d[field], typ):
-            raise ValueError(f"Field '{field}' must be {typ.__name__}, got {type(d[field]).__name__}")
-    
-    if d["type"] not in ("explore", "general"):
-        raise ValueError(f"Invalid type: {d['type']}. Must be 'explore' or 'general'")
-    
-    if "context" in d and not isinstance(d["context"], str):
-        raise ValueError("Field 'context' must be string")
-    
-    if "timeout_seconds" in d:
-        if not isinstance(d["timeout_seconds"], int) or d["timeout_seconds"] <= 0:
-            raise ValueError("Field 'timeout_seconds' must be positive int")
-
-
-def validate_response(d: dict) -> None:
-    """Validate SubagentResponse schema. Raises ValueError on invalid data."""
-    required = {"id": str, "status": str}
-    for field, typ in required.items():
-        if field not in d:
-            raise ValueError(f"Missing required field: {field}")
-        if not isinstance(d[field], typ):
-            raise ValueError(f"Field '{field}' must be {typ.__name__}, got {type(d[field]).__name__}")
-    
-    if d["status"] not in ("completed", "failed"):
-        raise ValueError(f"Invalid status: {d['status']}. Must be 'completed' or 'failed'")
-    
-    if "result" in d and not isinstance(d["result"], str):
-        raise ValueError("Field 'result' must be string")
-    
-    if "error" in d and d["error"] is not None and not isinstance(d["error"], str):
-        raise ValueError("Field 'error' must be string or null")
+QUEUE_DIR = ".harness-subagents"
+ID_PATTERN = re.compile(r"req-[A-Za-z0-9-]{1,64}")
 
 
 @dataclass
 class SubagentRequest:
     id: str
-    type: Literal["explore", "general"]
+    type: Literal["explore", "general", "review"]
     task: str
     context: str = ""
-    timeout_seconds: int = 120
+    timeout_seconds: int | None = None
+    route_id: str = ""
+    deadline_epoch: float | None = None
 
     @staticmethod
-    def create(type_: Literal["explore", "general"], task: str, context: str = "", timeout_seconds: int = 120) -> "SubagentRequest":
+    def create(
+        type_: Literal["explore", "general", "review"],
+        task: str,
+        context: str = "",
+        timeout_seconds: int | None = None,
+        route_id: str = "",
+        deadline_epoch: float | None = None,
+    ) -> "SubagentRequest":
         return SubagentRequest(
-            id=f"req-{uuid.uuid4().hex[:8]}",
+            id=f"req-{uuid.uuid4().hex[:12]}",
             type=type_,
             task=task,
             context=context,
             timeout_seconds=timeout_seconds,
+            route_id=route_id,
+            deadline_epoch=deadline_epoch,
         )
 
     def to_json(self) -> str:
@@ -86,6 +53,7 @@ class SubagentResponse:
     status: Literal["completed", "failed"]
     result: str = ""
     error: Optional[str] = None
+    route_id: str = ""
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -94,173 +62,183 @@ class SubagentResponse:
     def from_json(data: str) -> "SubagentResponse":
         d = json.loads(data)
         return SubagentResponse(
-            id=d["id"],
-            status=d["status"],
-            result=d.get("result", ""),
-            error=d.get("error"),
+            id=d["id"], status=d["status"], result=d.get("result", ""),
+            error=d.get("error"), route_id=d.get("route_id", ""),
         )
 
 
-def _validate_request(d: dict[str, Any]) -> SubagentRequest:
-    """Validate request schema strictly."""
-    required_fields = {"id", "type", "task"}
-    missing = required_fields - set(d.keys())
-    if missing:
-        raise ValueError(f"Missing required fields: {missing}")
+def _validate_id(value: str) -> str:
+    if not isinstance(value, str) or not ID_PATTERN.fullmatch(value):
+        raise ValueError(f"invalid subagent request id: {value!r}")
+    return value
 
-    # Validate type
-    req_type = d.get("type")
-    if req_type not in ("explore", "general"):
-        raise ValueError(f"Invalid type: {req_type!r}, must be 'explore' or 'general'")
 
-    # Validate timeout_seconds
-    timeout = d.get("timeout_seconds", 120)
-    if not isinstance(timeout, int) or timeout <= 0:
-        raise ValueError(f"timeout_seconds must be positive int, got {timeout!r}")
-
-    # Validate task is non-empty string
-    task = d.get("task")
-    if not isinstance(task, str) or not task.strip():
+def _validate_request(d: dict) -> SubagentRequest:
+    if not isinstance(d, dict):
+        raise ValueError("request must be object")
+    for field in ("id", "type", "task"):
+        if field not in d:
+            raise ValueError(f"Missing required field: {field}")
+    _validate_id(d["id"])
+    if d["type"] not in ("explore", "general", "review"):
+        raise ValueError("Invalid type: explore, general or review required")
+    if not isinstance(d["task"], str) or not d["task"].strip():
         raise ValueError("task must be non-empty string")
-
-    # Validate context is string
     context = d.get("context", "")
     if not isinstance(context, str):
         raise ValueError("context must be string")
-
+    timeout = d.get("timeout_seconds")
+    if timeout is not None and (not isinstance(timeout, int) or timeout <= 0):
+        raise ValueError("Field 'timeout_seconds' must be positive int or null")
+    deadline = d.get("deadline_epoch")
+    if deadline is not None and not isinstance(deadline, (int, float)):
+        raise ValueError("deadline_epoch must be number or null")
     return SubagentRequest(
-        id=d["id"],
-        type=req_type,
-        task=task,
-        context=context,
-        timeout_seconds=timeout,
+        id=d["id"], type=d["type"], task=d["task"], context=context,
+        timeout_seconds=timeout, route_id=str(d.get("route_id") or ""),
+        deadline_epoch=deadline,
     )
 
 
-def _validate_response(d: dict[str, Any]) -> SubagentResponse:
-    """Validate response schema strictly."""
-    required_fields = {"id", "status"}
-    missing = required_fields - set(d.keys())
-    if missing:
-        raise ValueError(f"Missing required fields: {missing}")
-
-    status = d.get("status")
-    if status not in ("completed", "failed"):
-        raise ValueError(f"Invalid status: {status!r}, must be 'completed' or 'failed'")
-
+def _validate_response(d: dict) -> SubagentResponse:
+    if not isinstance(d, dict):
+        raise ValueError("response must be object")
+    for field in ("id", "status"):
+        if field not in d:
+            raise ValueError(f"Missing required field: {field}")
+    _validate_id(d["id"])
+    if d["status"] not in ("completed", "failed"):
+        raise ValueError("Invalid status: completed or failed required")
     result = d.get("result", "")
-    if not isinstance(result, str):
-        raise ValueError("result must be string")
-
     error = d.get("error")
-    if error is not None and not isinstance(error, str):
-        raise ValueError("error must be string or null")
-
+    if not isinstance(result, str) or (error is not None and not isinstance(error, str)):
+        raise ValueError("invalid response result/error")
     return SubagentResponse(
-        id=d["id"],
-        status=status,
-        result=result,
-        error=error,
+        id=d["id"], status=d["status"], result=result, error=error,
+        route_id=str(d.get("route_id") or ""),
     )
+
+
+def validate_request(d: dict) -> None:
+    """Public compatibility wrapper used by tools/tests."""
+    _validate_request(d)
+
+
+def validate_response(d: dict) -> None:
+    _validate_response(d)
+
+
+def _queue(workspace: Path) -> Path:
+    return workspace / QUEUE_DIR
+
+
+def _atomic_json(path: Path, payload: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(payload + "\n", encoding="utf-8")
+    os.replace(tmp, path)
 
 
 def write_request(workspace: Path, request: SubagentRequest) -> None:
-    """Hermes calls this to submit a subagent request."""
-    (workspace / REQUEST_FILE).write_text(request.to_json() + "\n", encoding="utf-8")
+    _validate_id(request.id)
+    _atomic_json(_queue(workspace) / request.id / "request.json", request.to_json())
 
 
-def read_request(workspace: Path) -> Optional[SubagentRequest]:
-    """Monitor reads this to get the next request."""
-    path = workspace / REQUEST_FILE
-    if not path.exists():
-        return None
-    try:
-        data = path.read_text(encoding="utf-8").strip()
-        if not data:
+def pending_requests(workspace: Path) -> list[SubagentRequest]:
+    root = _queue(workspace)
+    if not root.exists():
+        return []
+    requests = []
+    for path in sorted(root.glob("req-*/request.json")):
+        try:
+            requests.append(_validate_request(json.loads(path.read_text(encoding="utf-8"))))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+    return requests
+
+
+def read_request(workspace: Path, request_id: str = "") -> Optional[SubagentRequest]:
+    if request_id:
+        path = _queue(workspace) / _validate_id(request_id) / "request.json"
+        if not path.exists():
             return None
-        d = json.loads(data)
-        return _validate_request(d)
-    except (json.JSONDecodeError, TypeError, KeyError, ValueError) as e:
-        print(f"[subagent-protocol] Invalid request: {e}", file=os.sys.stderr)
-        return None
+        try:
+            return _validate_request(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError, ValueError):
+            return None
+    pending = pending_requests(workspace)
+    return pending[0] if pending else None
 
 
 def write_response(workspace: Path, response: SubagentResponse) -> None:
-    """Monitor writes response here."""
-    (workspace / RESPONSE_FILE).write_text(response.to_json() + "\n", encoding="utf-8")
+    _validate_id(response.id)
+    _atomic_json(_queue(workspace) / response.id / "response.json", response.to_json())
 
 
-def read_response(workspace: Path) -> Optional[SubagentResponse]:
-    """Hermes reads response from here."""
-    path = workspace / RESPONSE_FILE
-    if not path.exists():
-        return None
-    try:
-        data = path.read_text(encoding="utf-8").strip()
-        if not data:
-            return None
-        return _validate_response(json.loads(data))
-    except (json.JSONDecodeError, TypeError, KeyError, ValueError) as e:
-        print(f"[subagent-protocol] Invalid response: {e}", file=os.sys.stderr)
-        return None
+def read_response(workspace: Path, request_id: str = "") -> Optional[SubagentResponse]:
+    paths = (
+        [_queue(workspace) / _validate_id(request_id) / "response.json"]
+        if request_id else sorted(_queue(workspace).glob("req-*/response.json"))
+    )
+    for path in reversed(paths):
+        if not path.exists():
+            continue
+        try:
+            return _validate_response(json.loads(path.read_text(encoding="utf-8")))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+    return None
 
 
-def clear_request(workspace: Path) -> None:
-    """Monitor clears request after picking it up."""
-    (workspace / REQUEST_FILE).unlink(missing_ok=True)
+def clear_request(workspace: Path, request_id: str = "") -> None:
+    if request_id:
+        (_queue(workspace) / _validate_id(request_id) / "request.json").unlink(missing_ok=True)
+        return
+    request = read_request(workspace)
+    if request:
+        clear_request(workspace, request.id)
 
 
-def clear_response(workspace: Path) -> None:
-    """Hermes clears response after reading."""
-    (workspace / RESPONSE_FILE).unlink(missing_ok=True)
+def clear_response(workspace: Path, request_id: str = "") -> None:
+    if request_id:
+        (_queue(workspace) / _validate_id(request_id) / "response.json").unlink(missing_ok=True)
+        return
+    response = read_response(workspace)
+    if response:
+        clear_response(workspace, response.id)
 
 
-# --- Helper for Hermes (can be imported in prompt-generated code) ---
-
-SUBAGENT_HELPER_PY = '''
-import json
-import os
-import sys
+SUBAGENT_HELPER_PY = r'''
+import json, os, time, uuid
 from pathlib import Path
+WS = Path(os.environ.get("HARNESS_WORKSPACE", "/workspace"))
+QUEUE = WS / ".harness-subagents"
 
-WORKSPACE = Path(os.environ.get("HARNESS_WORKSPACE", "/workspace"))
-REQUEST_FILE = WORKSPACE / "harness-subagent-request.json"
-RESPONSE_FILE = WORKSPACE / "harness-subagent-response.json"
-
-def call_subagent(type_: str, task: str, context: str = "", timeout: int = 120) -> dict:
-    """Call a harness subagent and wait for response.
-    
-    Usage from Hermes:
-        result = call_subagent("explore", "Find all React components", "Need to refactor ChatWindow")
-        print(result["result"])
-    """
-    import uuid
-    req_id = f"req-{uuid.uuid4().hex[:8]}"
-    request = {
-        "id": req_id,
-        "type": type_,
-        "task": task,
-        "context": context,
-        "timeout_seconds": timeout,
-    }
-    REQUEST_FILE.write_text(json.dumps(request) + "\\n")
-    
-    # Wait for response (polling)
-    import time
-    for _ in range(timeout * 2):  # poll every 0.5s
-        if RESPONSE_FILE.exists():
-            response = json.loads(RESPONSE_FILE.read_text())
-            RESPONSE_FILE.unlink(missing_ok=True)
-            return response
+def call_subagent(type_, task, context="", timeout=None):
+    req_id = f"req-{uuid.uuid4().hex[:12]}"
+    route_id = os.environ.get("HARNESS_ROUTE_ID", "")
+    raw_deadline = os.environ.get("HARNESS_ROUTE_DEADLINE")
+    deadline = float(raw_deadline) if raw_deadline else None
+    if deadline and timeout is not None:
+        deadline = min(deadline, time.time() + timeout)
+    elif timeout is not None:
+        deadline = time.time() + timeout
+    folder = QUEUE / req_id
+    folder.mkdir(parents=True, exist_ok=True)
+    payload = {"id": req_id, "type": type_, "task": task, "context": context,
+               "timeout_seconds": timeout, "route_id": route_id,
+               "deadline_epoch": deadline}
+    tmp = folder / "request.tmp"
+    tmp.write_text(json.dumps(payload) + "\n")
+    os.replace(tmp, folder / "request.json")
+    response_path = folder / "response.json"
+    while deadline is None or time.time() < deadline:
+        if response_path.exists():
+            response = json.loads(response_path.read_text())
+            if response.get("id") == req_id and response.get("route_id", "") == route_id:
+                response_path.unlink(missing_ok=True)
+                return response
         time.sleep(0.5)
-    
-    return {"id": req_id, "status": "failed", "error": "timeout waiting for subagent response"}
+    return {"id": req_id, "route_id": route_id, "status": "failed",
+            "error": "deadline waiting for subagent response"}
 '''
-
-
-if __name__ == "__main__":
-    # Demo
-    req = SubagentRequest.create("explore", "Find all .tsx files", "Refactoring task")
-    print("Request:", req.to_json())
-    resp = SubagentResponse(id=req.id, status="completed", result="Found 5 files: ...")
-    print("Response:", resp.to_json())

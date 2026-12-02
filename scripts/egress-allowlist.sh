@@ -133,7 +133,15 @@ else
 fi
 
 log "Iptables configured. Starting Hermes..."
-log "Command: ${ORIGINAL_CMD[*]}"
+# Не логируем полный ORIGINAL_CMD: в нём аргумент `-z <полный prompt задачи>`.
+# Логируем только безопасное описание: число аргументов и имена флагов.
+cmd_flags=()
+for arg in "${ORIGINAL_CMD[@]}"; do
+    case "$arg" in
+        -*) cmd_flags+=("$arg") ;;
+    esac
+done
+log "Command: ${#ORIGINAL_CMD[@]} args, flags: ${cmd_flags[*]:-<none>} (prompt and values not logged)"
 
 # Let the image's wrapper drop privileges to the remapped hermes user and exec
 # the requested Hermes command.

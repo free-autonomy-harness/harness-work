@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -29,6 +31,58 @@ class FetchIssueTest(unittest.TestCase):
         self.assertIn("readme-exists", text)
         self.assertIn("test -s README.md", text)
         self.assertIn("проверок в манифесте нет", fetch_issue.verify_checks(""))
+
+    def test_memory_disabled_does_not_read_snapshot(self) -> None:
+        with mock.patch.object(fetch_issue.structured_memory, "load_snapshot") as loader:
+            section, report = fetch_issue.memory_context(
+                target="sandbox", issue=10, title="Task", body="Body"
+            )
+        loader.assert_not_called()
+        self.assertEqual(section, "")
+        self.assertFalse(report["enabled"])
+
+    def test_memory_enabled_and_shadow_use_same_retrieval(self) -> None:
+        lesson = {
+            "id": "pages-source-only",
+            "target": "sandbox",
+            "task_type": "general",
+            "language": "",
+            "symptom": "Production Loading after Vite deploy",
+            "cause": "Source index published instead of dist",
+            "action": "Verify production HTML and browser before merge",
+            "verify_evidence": "Source fixture failed and built fixture passed",
+            "source_run": "run-1",
+            "source_issue": 10,
+            "created_at": "2026-12-02T00:00:00Z",
+            "status": "published",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            snapshot = Path(tmp) / "memory.json"
+            snapshot.write_text(json.dumps({"version": "v1", "lessons": [lesson]}))
+            env = {
+                "HARNESS_MEMORY_ENABLED": "true",
+                "HARNESS_MEMORY_SNAPSHOT": str(snapshot),
+            }
+            with mock.patch.dict(os.environ, env, clear=False):
+                section, report = fetch_issue.memory_context(
+                    target="sandbox", issue=11, title="Vite production Loading", body="dist"
+                )
+            self.assertIn("pages-source-only", section)
+            self.assertEqual(report["lesson_ids"], ["pages-source-only"])
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "HARNESS_MEMORY_ENABLED": "false",
+                    "HARNESS_MEMORY_SHADOW": "true",
+                    "HARNESS_MEMORY_SNAPSHOT": str(snapshot),
+                },
+                clear=False,
+            ):
+                shadow, shadow_report = fetch_issue.memory_context(
+                    target="sandbox", issue=11, title="Vite production Loading", body="dist"
+                )
+            self.assertEqual(shadow, "")
+            self.assertEqual(shadow_report["lesson_ids"], ["pages-source-only"])
 
     def test_render_replaces_all_placeholders(self) -> None:
         text = fetch_issue.render(

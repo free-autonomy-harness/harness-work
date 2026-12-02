@@ -112,6 +112,104 @@ def load_marked(
     return {}, None
 
 
+USAGE_FIELDS = ("failure", "api_calls", "completed", "failed", "partial", "turn_exit_reason")
+DIAG_ERROR_CHARS = 160
+
+
+def load_usage(artifact_dir: Path) -> dict[str, dict[str, Any]]:
+    """Прочитать structured Hermes usage-<route>.json, если они есть в artifact."""
+    usage: dict[str, dict[str, Any]] = {}
+    if not artifact_dir.is_dir():
+        return usage
+    for path in sorted(artifact_dir.glob("usage-*.json")):
+        route = path.name[len("usage-") : -len(".json")]
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (json.JSONDecodeError, OSError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        picked = {
+            key: redact(str(value))[:DIAG_ERROR_CHARS] if key == "failure" else value
+            for key in USAGE_FIELDS
+            if (value := data.get(key)) is not None
+        }
+        if picked:
+            usage[route] = picked
+    return usage
+
+
+def diagnostic_error(attempt: dict[str, Any], usage: dict[str, Any]) -> str | None:
+    """Короткая полезная ошибка без случайного хвоста prompt из stderr.
+
+    Основной источник — structured usage.failure. Старые meta без usage
+    поддерживаются, но их сырые multiline/длинные ошибки не публикуются:
+    именно там Hermes возвращал фрагменты исходного prompt.
+    """
+    failure = usage.get("failure")
+    if failure:
+        return redact(str(failure))[:DIAG_ERROR_CHARS]
+    error = str(attempt.get("error") or "").strip()
+    if not error or len(error) > DIAG_ERROR_CHARS or "\n" in error or "\r" in error:
+        return None
+    return redact(error)[:DIAG_ERROR_CHARS]
+
+
+def route_diagnostics(meta: dict | None, artifact_dir: Path) -> list[dict[str, Any]]:
+    """Structured диагностика attempts с compat для старого/отсутствующего meta."""
+    attempts = (meta or {}).get("attempts")
+    if not isinstance(attempts, list):
+        attempts = []
+    usage_by_route = load_usage(artifact_dir)
+    items: list[dict[str, Any]] = []
+    for attempt in attempts:
+        if not isinstance(attempt, dict):
+            continue
+        route = str(attempt.get("route") or "")
+        kind = str(attempt.get("kind") or "route")
+        usage = usage_by_route.get(route, {}) if kind != "preflight" else {}
+        item: dict[str, Any] = {
+            "kind": kind,
+            "route": route,
+            "model": str(attempt.get("model") or ""),
+            "exit": attempt.get("exit"),
+            "duration_s": attempt.get("duration_s"),
+            "last_activity": attempt.get("last_activity"),
+            "last_activity_age_s": attempt.get("last_activity_age_s"),
+            "error": diagnostic_error(attempt, usage),
+        }
+        if usage:
+            item["usage"] = usage
+        items.append(item)
+    return items
+
+
+def summarize_routes(items: list[dict[str, Any]]) -> str:
+    """Например: «kimi: HTTP 429 после 52 calls / 4223 s → mistral: success / 840 s»."""
+    parts: list[str] = []
+    for item in items:
+        if item.get("kind") == "preflight":
+            continue
+        route = str(item.get("route") or "?")
+        duration = item.get("duration_s")
+        duration_text = (
+            f" / {round(float(duration))} s" if isinstance(duration, (int, float)) else ""
+        )
+        usage = item.get("usage") or {}
+        failure = usage.get("failure")
+        if failure:
+            calls = usage.get("api_calls")
+            calls_text = f" после {calls} calls" if isinstance(calls, (int, float)) else ""
+            parts.append(f"{route}: {failure}{calls_text}{duration_text}")
+        elif item.get("exit") == 0:
+            parts.append(f"{route}: success{duration_text}")
+        elif item.get("error"):
+            parts.append(f"{route}: {item['error']}{duration_text}")
+        else:
+            parts.append(f"{route}: exit={item.get('exit')}{duration_text}")
+    return " → ".join(parts)
+
+
 def render_state(state: dict[str, Any]) -> str:
     lines = ["## Harness: состояние итерации", ""]
     if state.get("iteration") is not None:
@@ -283,15 +381,18 @@ def _main() -> int:
         sub_calls = int(sub_calls or 0)
     except (TypeError, ValueError):
         sub_calls = 0
+    diagnostics = route_diagnostics(meta, artifact_dir)
+    chain_summary = summarize_routes(diagnostics)
     if failed:
-        reason = ""
-        if meta:
-            reason = str(meta.get("error") or "")
-            for attempt in meta.get("attempts") or []:
-                reason += f"\n{attempt.get('route')}: {attempt.get('error') or attempt.get('exit')}"
-        detail = redact(f"work/agent завершился с `{conclusion or 'unknown'}`" + (
-            f": {reason[:800]}" if reason else ""
-        ))
+        # Не публикуем сырые attempt.error: в старых meta это хвост stderr,
+        # который мог содержать значительную часть prompt. Вместо него —
+        # structured route/exit/duration/usage diagnostics.
+        meta_error = diagnostic_error(meta or {}, {})
+        detail = redact(
+            f"work/agent завершился с `{conclusion or 'unknown'}`"
+            + (f": {meta_error}" if meta_error else "")
+            + (f". Маршруты: {chain_summary}" if chain_summary else "")
+        )
         # Действие — изменение комментария: один живой progress-комментарий
         # обновляется на месте. Отдельный failure-комментарий каждый раз
         # создавал дубли и оставлял issue без внятного диагноза.
@@ -317,6 +418,7 @@ def _main() -> int:
                 "publish_run_url": "",
                 "finished": False,
                 "summary": detail[:600],
+                "route_diagnostics": diagnostics,
                 "subagents": {**subagents, "calls": sub_calls},
                 "next": "Устранить причину падения и вернуть задачу в очередь (`harness:task`).",
             },
@@ -335,7 +437,8 @@ def _main() -> int:
         "agent",
         "done",
         f"route={route}, model={model}, "
-        f"attempts={main_attempts}, subagents={sub_calls}",
+        f"attempts={main_attempts}, subagents={sub_calls}"
+        + (f", маршруты: {chain_summary}" if chain_summary else ""),
         url=agent_url,
     )
     update_state(
@@ -345,6 +448,9 @@ def _main() -> int:
         {
             "run_id": str(run_id),
             "work_run_url": agent_url,
+            "publish_run_url": "",
+            "summary": chain_summary or f"success via {route}",
+            "route_diagnostics": diagnostics,
             "subagents": {**subagents, "calls": sub_calls},
         },
     )

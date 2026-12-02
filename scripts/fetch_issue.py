@@ -10,6 +10,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import structured_memory
+
 
 def api_get(path: str, token: str) -> dict:
     req = urllib.request.Request(
@@ -98,6 +100,51 @@ def verify_checks(raw: str) -> str:
     )
 
 
+def memory_context(
+    *,
+    target: str,
+    issue: int,
+    title: str,
+    body: str,
+) -> tuple[str, dict[str, object]]:
+    """Shadow/A/B memory: disabled path не читает snapshot и не меняет prompt."""
+    enabled = os.environ.get("HARNESS_MEMORY_ENABLED", "").lower() in {"1", "true", "yes", "on"}
+    shadow = os.environ.get("HARNESS_MEMORY_SHADOW", "").lower() in {"1", "true", "yes", "on"}
+    report: dict[str, object] = {
+        "enabled": enabled,
+        "shadow": shadow,
+        "lesson_ids": [],
+        "snapshot_sha256": "",
+        "error": None,
+    }
+    if not enabled and not shadow:
+        return "", report
+    path = Path(
+        os.environ.get("HARNESS_MEMORY_SNAPSHOT")
+        or Path(__file__).resolve().parents[1] / "memory" / "published.json"
+    )
+    try:
+        digest, lessons = structured_memory.load_snapshot(path)
+        selected = structured_memory.retrieve(
+            lessons,
+            target=target,
+            title=title,
+            body=body,
+            task_type=os.environ.get("HARNESS_MEMORY_TASK_TYPE", "general"),
+            language=os.environ.get("HARNESS_MEMORY_LANGUAGE", ""),
+            exclude_issue=issue,
+        )
+        report["lesson_ids"] = [item["id"] for item in selected]
+        report["snapshot_sha256"] = digest
+        if enabled:
+            return "\n\n## Structured memory (reference only)\n\n" + structured_memory.render(selected) + "\n", report
+    except (OSError, ValueError, json.JSONDecodeError) as exc:
+        report["error"] = f"{type(exc).__name__}: {exc}"
+        if os.environ.get("HARNESS_MEMORY_STRICT", "").lower() in {"1", "true", "yes", "on"}:
+            raise
+    return "", report
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--repo", required=True, help="owner/harness-core")
@@ -115,6 +162,12 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     issue = api_get(f"/repos/{args.repo}/issues/{args.issue}", token)
+    memory_section, memory_report = memory_context(
+        target=args.target,
+        issue=args.issue,
+        title=str(issue.get("title") or ""),
+        body=str(issue.get("body") or ""),
+    )
     # GET /user недоступен installation token GitHub App (403).
     bot_login = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or "free-autonomy-harness-bot[bot]"
     state = load_state(token, args.repo, args.issue, bot_login=bot_login)
@@ -139,11 +192,15 @@ def main(argv: list[str] | None = None) -> int:
             "BODY": issue.get("body") or "",
             "KNOWN_MODELS": known_models(),
             "VERIFY_CHECKS": verify_checks(args.verify_json),
+            "MEMORY_SECTION": memory_section,
         },
     )
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     (out_dir / "prompt.txt").write_text(prompt, encoding="utf-8")
+    (out_dir / "memory.json").write_text(
+        json.dumps(memory_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     (out_dir / "issue.json").write_text(
         json.dumps(
             {

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -19,6 +20,7 @@ from scripts.subagent_protocol import (  # noqa: E402
     validate_request,
     validate_response,
     write_request,
+    pending_requests,
     read_request,
     write_response,
     read_response,
@@ -42,7 +44,7 @@ class SubagentProtocolTest(unittest.TestCase):
         self.assertEqual(req.type, "explore")
         self.assertEqual(req.task, "Find all .tsx files")
         self.assertEqual(req.context, "Refactoring task")
-        self.assertEqual(req.timeout_seconds, 120)
+        self.assertIsNone(req.timeout_seconds)
 
     def test_request_to_json(self) -> None:
         req = SubagentRequest.create("general", "Fix bug", "")
@@ -50,7 +52,7 @@ class SubagentProtocolTest(unittest.TestCase):
         self.assertEqual(data["type"], "general")
         self.assertEqual(data["task"], "Fix bug")
         self.assertEqual(data["context"], "")
-        self.assertEqual(data["timeout_seconds"], 120)
+        self.assertIsNone(data["timeout_seconds"])
 
     def test_response_creation(self) -> None:
         resp = SubagentResponse(id="req-abc123", status="completed", result="Done")
@@ -145,8 +147,8 @@ class SubagentProtocolTest(unittest.TestCase):
     def test_helper_py_present(self) -> None:
         self.assertIn("call_subagent", SUBAGENT_HELPER_PY)
         self.assertIn("HARNESS_WORKSPACE", SUBAGENT_HELPER_PY)
-        self.assertIn("harness-subagent-request.json", SUBAGENT_HELPER_PY)
-        self.assertIn("harness-subagent-response.json", SUBAGENT_HELPER_PY)
+        self.assertIn(".harness-subagents", SUBAGENT_HELPER_PY)
+        self.assertIn("response.json", SUBAGENT_HELPER_PY)
 
 
 class SubagentStatsTest(unittest.TestCase):
@@ -185,10 +187,47 @@ class SubagentStatsTest(unittest.TestCase):
 
             with mock.patch.object(monitor, "_call_nvidia", side_effect=fake_call):
                 self.assertTrue(monitor.run_once())
-            self.assertEqual(seen, ["first", "second"])
+            self.assertEqual(seen, ["first", "first", "first", "second"])
             data = json.loads(stats.read_text())
             self.assertEqual(data["requests"][0]["status"], "completed")
             self.assertEqual(data["requests"][0]["model"], "second")
+
+    def test_long_subagent_uses_route_deadline_not_120_seconds(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            monitor = SubagentMonitor(workspace=workspace, api_key="x" * 12)
+            request = SubagentRequest.create(
+                "general", "Long task", route_id="route-long",
+                deadline_epoch=time.time() + 150,
+            )
+            with mock.patch.object(monitor, "_call_nvidia", return_value="done"):
+                response = monitor._execute_subagent(request)
+            self.assertEqual(response.status, "completed")
+            self.assertEqual(response.route_id, "route-long")
+
+    def test_expired_deadline_does_not_call_models(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            monitor = SubagentMonitor(workspace=Path(tmp), api_key="x" * 12)
+            request = SubagentRequest.create(
+                "general", "Expired", deadline_epoch=time.time() - 1,
+            )
+            with mock.patch.object(monitor, "_call_nvidia") as call:
+                response = monitor._execute_subagent(request)
+            call.assert_not_called()
+            self.assertEqual(response.status, "failed")
+            self.assertIn("deadline", response.error)
+
+    def test_pending_queue_preserves_unique_ids(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace = Path(tmp)
+            first = SubagentRequest.create("explore", "first", route_id="r1")
+            second = SubagentRequest.create("review", "second", route_id="r2")
+            write_request(workspace, first)
+            write_request(workspace, second)
+            self.assertEqual({r.id for r in pending_requests(workspace)}, {first.id, second.id})
+            write_response(workspace, SubagentResponse(first.id, "completed", result="one", route_id="r1"))
+            self.assertEqual(read_response(workspace, first.id).route_id, "r1")
+            self.assertIsNone(read_response(workspace, second.id))
 
     def test_monitor_counts_calls_into_artifact(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

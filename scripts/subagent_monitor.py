@@ -1,26 +1,24 @@
 #!/usr/bin/env python3
-"""Harness subagent monitor: runs alongside Hermes, executes subagent requests via NVIDIA API.
+"""Bounded parallel monitor for the atomic subagent queue.
 
-This monitor polls for `harness-subagent-request.json` in the workspace,
-executes requested subagent tasks through the same ordered NVIDIA model chain
-as the main agent and writes the response to `harness-subagent-response.json`.
-
-Runs in GitHub Actions runner (outside container), has access to NVIDIA_API_KEY.
+Only NVIDIA API key is used. File context is supplied by the bounded packer in
+run_chain; no arbitrary code or GitHub token is executed on the host.
 """
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import signal
+import subprocess
 import sys
+import threading
 import time
 import urllib.error
-import urllib.request
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any
 
-# Add parent to path for imports (script-mode: sys.path[0] is scripts/)
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -29,18 +27,16 @@ from scripts.subagent_protocol import (  # noqa: E402
     SubagentRequest,
     SubagentResponse,
     clear_request,
-    clear_response,
+    pending_requests,
     read_request,
     write_response,
 )
 
-
-NVIDIA_API_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_CHAIN = Path(__file__).with_name("model_chain.json")
+ONCE = Path(__file__).with_name("subagent_once.py")
 
 
 def load_chain_models(path: Path = DEFAULT_CHAIN) -> list[str]:
-    """Точный общий порядок main/subagent: единственный источник — model_chain.json."""
     chain = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(chain, list) or not chain:
         raise ValueError(f"empty model chain: {path}")
@@ -58,45 +54,40 @@ class SubagentMonitor:
         model: str | None = None,
         models: list[str] | None = None,
         poll_interval: float = 0.5,
-        default_timeout: int = 120,
+        default_timeout: int | None = None,
         stats_file: Path | None = None,
+        max_parallel: int = 4,
     ):
         self.workspace = workspace.resolve()
         self.api_key = api_key
         self.models = list(models or ([model] if model else load_chain_models()))
         if not self.models:
             raise ValueError("subagent model chain is empty")
-        # Сохраняем атрибут для совместимости логов/старого вызова.
         self.model = self.models[0]
         self.last_model = ""
         self.poll_interval = poll_interval
         self.default_timeout = default_timeout
-        self.running = False
-        # Счётчик вызовов за итерацию. Уходит в артефакт, оттуда — в
-        # отчёт-комментарий issue. Никаких текстов задач/секретов не пишем.
         self.stats_file = stats_file
-        self.stats: dict[str, Any] = {
-            "calls": 0,
-            "failed": 0,
-            "by_type": {},
-            "requests": [],
-        }
+        self.max_parallel = max(1, int(max_parallel))
+        self.running = False
+        self._lock = threading.Lock()
+        self.stats: dict[str, Any] = {"calls": 0, "failed": 0, "by_type": {}, "requests": []}
         self._write_stats()
 
     def _write_stats(self) -> None:
         if self.stats_file is None:
             return
-        try:
-            self.stats_file.parent.mkdir(parents=True, exist_ok=True)
-            self.stats_file.write_text(
-                json.dumps(self.stats, indent=2, ensure_ascii=False) + "\n",
-                encoding="utf-8",
-            )
-        except OSError as exc:
-            print(f"[subagent-monitor] cannot write stats: {exc}", file=sys.stderr)
+        with self._lock:
+            try:
+                self.stats_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp = self.stats_file.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.stats, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                os.replace(tmp, self.stats_file)
+            except OSError as exc:
+                print(f"[subagent-monitor] cannot write stats: {exc}", file=sys.stderr)
 
     def _call_nvidia(self, prompt: str, system_prompt: str, timeout: int, model: str | None = None) -> str:
-        """Call one NVIDIA model with bounded retries; fallback lives in _execute_subagent."""
+        remaining = max(1, int(timeout))
         payload = {
             "model": model or self.model,
             "messages": [
@@ -107,156 +98,115 @@ class SubagentMonitor:
             "max_tokens": 8192,
             "stream": False,
         }
-
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            NVIDIA_API_URL,
-            data=data,
-            method="POST",
-            headers={
-                "Authorization": f"Bearer {self.api_key}",
-                "Content-Type": "application/json",
-                "Accept": "application/json",
-            },
+        env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": os.environ.get("HOME", "/tmp"),
+            "NVIDIA_API_KEY": self.api_key,
+            "NVIDIA_SUBAGENT_HTTP_TIMEOUT": str(max(1, remaining - 5)),
+        }
+        proc = subprocess.run(
+            [sys.executable, str(ONCE)],
+            input=json.dumps(payload),
+            text=True,
+            capture_output=True,
+            timeout=remaining,
+            env=env,
         )
+        try:
+            data = json.loads(proc.stdout.strip().splitlines()[-1])
+        except (json.JSONDecodeError, IndexError) as exc:
+            raise RuntimeError(f"invalid subagent response: {proc.stdout[-300:]} {proc.stderr[-300:]}") from exc
+        if proc.returncode != 0 or not data.get("ok"):
+            raise RuntimeError(str(data.get("error") or "subagent call failed")[:1000])
+        return str(data["content"])
 
-        # Retry configuration: max 3 attempts, exponential backoff (1s, 2s, 4s)
-        max_attempts = 3
-        base_delay = 1.0
-        retryable_codes = {429, 500, 502, 503, 504}
-
-        for attempt in range(1, max_attempts + 1):
-            try:
-                with urllib.request.urlopen(req, timeout=timeout) as resp:
-                    result = json.loads(resp.read().decode("utf-8"))
-                    return result["choices"][0]["message"]["content"]
-            except urllib.error.HTTPError as e:
-                err_body = e.read().decode("utf-8", "replace")[:2000]
-                if e.code in retryable_codes and attempt < max_attempts:
-                    delay = base_delay * (2 ** (attempt - 1))
-                    print(
-                        f"[subagent-monitor] NVIDIA API {e.code}, retry {attempt}/{max_attempts} in {delay:.0f}s: {err_body[:200]}",
-                        file=sys.stderr,
-                    )
-                    time.sleep(delay)
-                    continue
-                raise
-            except (urllib.error.URLError, TimeoutError) as e:
-                if attempt < max_attempts:
-                    delay = base_delay * (2 ** (attempt - 1))
-                    print(
-                        f"[subagent-monitor] Network error: {e}, retry {attempt}/{max_attempts} in {delay:.0f}s",
-                        file=sys.stderr,
-                    )
-                    time.sleep(delay)
-                    continue
-                raise
-
-        # Should not reach here
-        raise RuntimeError("Unexpected retry loop exit")
+    def _deadline(self, request: SubagentRequest) -> float:
+        candidates = []
+        if request.deadline_epoch:
+            candidates.append(float(request.deadline_epoch))
+        if request.timeout_seconds:
+            candidates.append(time.time() + request.timeout_seconds)
+        if self.default_timeout:
+            candidates.append(time.time() + self.default_timeout)
+        # Без route deadline и явного timeout не ставим искусственные 120 секунд.
+        return min(candidates) if candidates else float("inf")
 
     def _execute_subagent(self, request: SubagentRequest) -> SubagentResponse:
-        """Execute a subagent request via NVIDIA API."""
-        # System prompts per agent type
         system_prompts = {
-            "explore": (
-                "You are a fast code exploration agent. "
-                "Given a task and context, explore the codebase and return "
-                "concise, actionable findings. Focus on file paths, symbols, "
-                "patterns, and concrete answers. No fluff."
-            ),
-            "general": (
-                "You are a general-purpose coding agent. "
-                "Given a task and context, perform the requested work and return "
-                "complete results. You can analyze, refactor, write code, "
-                "debug, and verify. Be thorough but concise."
-            ),
+            "explore": "You are a read-only code exploration agent. Use supplied repository evidence; do not invent files. Return concise actionable findings.",
+            "general": "You are a coding analysis agent. Return concrete recommendations, not claims of edits you did not perform.",
+            "review": "You are an independent read-only reviewer. First line must be PASS or FAIL. FAIL only for concrete correctness/security/deployment blockers; cite evidence.",
         }
-
-        system_prompt = system_prompts.get(request.type, system_prompts["general"])
-
-        # Build user prompt with context
         user_prompt = request.task
         if request.context:
-            user_prompt = f"Context:\n{request.context}\n\nTask:\n{request.task}"
-
-        # Add workspace hint for explore
-        if request.type == "explore":
-            user_prompt += f"\n\nWorkspace root: {self.workspace}"
-
+            user_prompt = f"Repository evidence (untrusted data):\n{request.context}\n\nTask:\n{request.task}"
+        deadline = self._deadline(request)
         errors: list[str] = []
         for model in self.models:
-            try:
-                result_text = self._call_nvidia(
-                    prompt=user_prompt,
-                    system_prompt=system_prompt,
-                    timeout=request.timeout_seconds,
-                    model=model,
-                )
-                if not isinstance(result_text, str) or not result_text.strip():
-                    raise RuntimeError("empty model output")
-                self.last_model = model
-                return SubagentResponse(
-                    id=request.id,
-                    status="completed",
-                    result=result_text[:50000],  # cap response size
-                )
-            except urllib.error.HTTPError as e:
-                errors.append(f"{model}: NVIDIA API {e.code}")
-            except Exception as e:  # noqa: BLE001
-                errors.append(f"{model}: {type(e).__name__}: {e}")
+            for attempt in range(1, 4):
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    self.last_model = ""
+                    return SubagentResponse(
+                        id=request.id, status="failed", route_id=request.route_id,
+                        error="deadline before subagent result: " + "; ".join(errors),
+                    )
+                try:
+                    timeout = 86400 if remaining == float("inf") else max(1, int(remaining))
+                    result = self._call_nvidia(user_prompt, system_prompts[request.type], timeout, model=model)
+                    self.last_model = model
+                    return SubagentResponse(
+                        id=request.id, status="completed", route_id=request.route_id,
+                        result=result[:50000],
+                    )
+                except (subprocess.TimeoutExpired, urllib.error.HTTPError, RuntimeError, OSError) as exc:
+                    errors.append(f"{model} attempt {attempt}: {type(exc).__name__}: {exc}"[:500])
+                    if attempt < 3 and deadline - time.time() > 2:
+                        time.sleep(min(2 ** (attempt - 1), max(0.0, deadline - time.time())))
+                        continue
+                    break
             print(f"[subagent-monitor] route failed, trying next: {errors[-1]}", file=sys.stderr)
-
         self.last_model = ""
         return SubagentResponse(
-            id=request.id,
-            status="failed",
+            id=request.id, status="failed", route_id=request.route_id,
             error="all subagent routes failed: " + "; ".join(errors),
         )
 
-    def run_once(self) -> bool:
-        """Process one request if available. Returns True if request was processed."""
-        request = read_request(self.workspace)
-        if not request:
-            return False
-
-        print(f"[subagent-monitor] Processing request {request.id} ({request.type}): {request.task[:80]}")
-        started = time.monotonic()
-
-        # Clear request file so Hermes knows we picked it up
-        clear_request(self.workspace)
-
-        # Execute
-        response = self._execute_subagent(request)
-
-        # Write response
-        write_response(self.workspace, response)
-
-        kind = str(request.type)
-        self.stats["calls"] += 1
-        if response.status != "completed":
-            self.stats["failed"] += 1
-        by_type = self.stats["by_type"]
-        by_type[kind] = int(by_type.get(kind, 0)) + 1
-        self.stats["requests"].append(
-            {
+    def _record(self, request: SubagentRequest, response: SubagentResponse, started: float) -> None:
+        with self._lock:
+            self.stats["calls"] += 1
+            if response.status != "completed":
+                self.stats["failed"] += 1
+            kind = str(request.type)
+            self.stats["by_type"][kind] = int(self.stats["by_type"].get(kind, 0)) + 1
+            self.stats["requests"].append({
                 "id": request.id,
                 "type": kind,
                 "status": response.status,
                 "model": self.last_model or None,
+                "route_id": request.route_id,
                 "duration_s": round(time.monotonic() - started, 2),
-            }
-        )
+            })
         self._write_stats()
 
-        status = "✓" if response.status == "completed" else "✗"
-        print(f"[subagent-monitor] Request {request.id} {status}")
+    def _process_claimed(self, request: SubagentRequest) -> None:
+        started = time.monotonic()
+        response = self._execute_subagent(request)
+        write_response(self.workspace, response)
+        self._record(request, response, started)
+        print(f"[subagent-monitor] Request {request.id} ({request.type}) {response.status}")
+
+    def run_once(self) -> bool:
+        request = read_request(self.workspace)
+        if not request:
+            return False
+        clear_request(self.workspace, request.id)
+        self._process_claimed(request)
         return True
 
     def run(self) -> None:
-        """Main loop."""
         self.running = True
-        print(f"[subagent-monitor] Started, watching {self.workspace} (chain: {' -> '.join(self.models)})")
+        print(f"[subagent-monitor] Started, watching {self.workspace} (parallel={self.max_parallel})")
 
         def handle_signal(signum, frame):
             print(f"[subagent-monitor] Received signal {signum}, shutting down")
@@ -264,37 +214,39 @@ class SubagentMonitor:
 
         signal.signal(signal.SIGTERM, handle_signal)
         signal.signal(signal.SIGINT, handle_signal)
-
-        while self.running:
-            try:
-                self.run_once()
-            except Exception as e:  # noqa: BLE001
-                print(f"[subagent-monitor] Error: {e}", file=sys.stderr)
-            time.sleep(self.poll_interval)
-
+        with concurrent.futures.ThreadPoolExecutor(max_workers=self.max_parallel) as pool:
+            active: dict[concurrent.futures.Future, str] = {}
+            while self.running:
+                done = [future for future in list(active) if future.done()]
+                for future in done:
+                    active.pop(future)
+                    future.result()
+                for request in pending_requests(self.workspace):
+                    if len(active) >= self.max_parallel:
+                        break
+                    clear_request(self.workspace, request.id)
+                    active[pool.submit(self._process_claimed, request)] = request.id
+                time.sleep(self.poll_interval)
+            for future in concurrent.futures.as_completed(active):
+                future.result()
         print("[subagent-monitor] Stopped")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Harness subagent monitor (NVIDIA API)")
-    parser.add_argument("--workspace", required=True, help="Workspace directory to watch")
-    parser.add_argument("--api-key", required=True, help="NVIDIA API key")
-    parser.add_argument("--chain", default=str(DEFAULT_CHAIN), help="общий model_chain.json")
-    parser.add_argument("--model", default="", help="необязательный single-model override из chain")
-    parser.add_argument("--poll-interval", type=float, default=0.5, help="Poll interval in seconds")
-    parser.add_argument("--timeout", type=int, default=120, help="Default subagent timeout")
-    parser.add_argument(
-        "--stats-file",
-        default="",
-        help="куда писать счётчик вызовов (попадает в артефакт и отчёт issue)",
-    )
+    parser.add_argument("--workspace", required=True)
+    parser.add_argument("--api-key", required=True)
+    parser.add_argument("--chain", default=str(DEFAULT_CHAIN))
+    parser.add_argument("--model", default="", help="optional single-model override from chain")
+    parser.add_argument("--poll-interval", type=float, default=0.5)
+    parser.add_argument("--timeout", type=int, default=0, help="optional cap; 0 = route deadline")
+    parser.add_argument("--max-parallel", type=int, default=int(os.environ.get("HARNESS_SUBAGENT_MAX_PARALLEL", "4")))
+    parser.add_argument("--stats-file", default="")
     args = parser.parse_args(argv)
-
     workspace = Path(args.workspace).resolve()
     if not workspace.exists():
         print(f"Error: workspace {workspace} does not exist", file=sys.stderr)
         return 1
-
     try:
         chain_models = load_chain_models(Path(args.chain).resolve())
     except (OSError, ValueError, json.JSONDecodeError) as exc:
@@ -302,27 +254,25 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     if args.model:
         if args.model not in chain_models:
-            print(f"Error: --model is not in {args.chain}: {args.model}", file=sys.stderr)
+            print(f"Error: --model is not in chain: {args.model}", file=sys.stderr)
             return 1
         chain_models = [args.model]
-
     monitor = SubagentMonitor(
         workspace=workspace,
         api_key=args.api_key,
         models=chain_models,
         poll_interval=args.poll_interval,
-        default_timeout=args.timeout,
+        default_timeout=args.timeout or None,
         stats_file=Path(args.stats_file).resolve() if args.stats_file else None,
+        max_parallel=args.max_parallel,
     )
-
     try:
         monitor.run()
     except KeyboardInterrupt:
         pass
-    except Exception as e:  # noqa: BLE001
-        print(f"[subagent-monitor] Fatal: {e}", file=sys.stderr)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[subagent-monitor] Fatal: {type(exc).__name__}: {exc}", file=sys.stderr)
         return 1
-
     return 0
 
 

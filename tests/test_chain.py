@@ -387,7 +387,14 @@ class ChainTest(unittest.TestCase):
                 run_chain, "preflight_route", side_effect=fake_preflight
             ), mock.patch.object(
                 run_chain, "run_route", return_value={"route": "alive", "exit": 0, "error": None}
-            ) as main_call, mock.patch.object(run_chain, "make_patch", side_effect=fake_make_patch):
+            ) as main_call, mock.patch.object(run_chain, "make_patch", side_effect=fake_make_patch), mock.patch.object(
+                run_chain,
+                "call_orchestrated_subagent",
+                side_effect=lambda *args, **kwargs: {
+                    "status": "completed",
+                    "result": "PASS" if kwargs["kind"] == "review" else "findings",
+                },
+            ):
                 self.assertEqual(run_chain._main(argv), 0)
             main_call.assert_called_once()
             self.assertEqual(main_call.call_args.args[0]["name"], "alive")
@@ -437,7 +444,7 @@ class ChainTest(unittest.TestCase):
             def fake_run_route(route, **kwargs):
                 calls.append({"route": route["name"], **kwargs})
                 if route["name"] == "first":
-                    self.assertTrue(kwargs["reset"])
+                    self.assertFalse(kwargs["reset"])
                     run_chain.reset_workspace(base, workspace)
                     (workspace / "README.md").write_text("partial\n", encoding="utf-8")
                     (workspace / "harness-state.json").write_text(
@@ -463,7 +470,14 @@ class ChainTest(unittest.TestCase):
             ]
             with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
                 run_chain, "preflight_route", return_value={"exit": 0, "error": None}
-            ), mock.patch.object(run_chain, "run_route", side_effect=fake_run_route):
+            ), mock.patch.object(run_chain, "run_route", side_effect=fake_run_route), mock.patch.object(
+                run_chain,
+                "call_orchestrated_subagent",
+                side_effect=lambda *args, **kwargs: {
+                    "status": "completed",
+                    "result": "PASS" if kwargs["kind"] == "review" else "findings",
+                },
+            ):
                 self.assertEqual(run_chain._main(argv), 0)
 
             self.assertEqual([call["route"] for call in calls], ["first", "second"])
@@ -473,6 +487,99 @@ class ChainTest(unittest.TestCase):
             self.assertEqual(meta["files"], ["README.md", "harness-state.json"])
             self.assertIn("finished", (out / "patch.diff").read_text(encoding="utf-8"))
             self.assertEqual(len(meta["attempts"]), 4)  # 2 preflight + 2 main routes
+
+    def test_failed_mandatory_explore_skips_main_call(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "base").mkdir()
+            out = root / "out"
+            out.mkdir()
+            prompt = root / "prompt.txt"
+            prompt.write_text("task")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([{
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_GLM53_FLASH,
+                "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
+            }]))
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt),
+                "--base", str(root / "base"), "--workspace", str(root / "workspace"),
+                "--out", str(out), "--target", "sandbox", "--issue", "10", "--base-sha", "a" * 40,
+            ]
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+                run_chain, "preflight_route", return_value={"exit": 0, "error": None}
+            ), mock.patch.object(
+                run_chain, "call_orchestrated_subagent", return_value={"status": "failed", "error": "deadline"}
+            ), mock.patch.object(run_chain, "run_route") as main_call:
+                self.assertEqual(run_chain._main(argv), 1)
+            main_call.assert_not_called()
+            meta = json.loads((out / "meta.json").read_text())
+            self.assertIn("explore subagent failed", meta["attempts"][-1]["error"])
+
+    def test_review_rejection_removes_patch(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "base").mkdir()
+            out = root / "out"
+            out.mkdir()
+            prompt = root / "prompt.txt"
+            prompt.write_text("task")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([{
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_GLM53_FLASH,
+                "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
+            }]))
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt),
+                "--base", str(root / "base"), "--workspace", str(root / "workspace"),
+                "--out", str(out), "--target", "sandbox", "--issue", "10", "--base-sha", "a" * 40,
+            ]
+            def subagent(*args, **kwargs):
+                if kwargs["kind"] == "review":
+                    return {"status": "completed", "result": "FAIL: deployment missing"}
+                return {"status": "completed", "result": "explore done"}
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+                run_chain, "preflight_route", return_value={"exit": 0, "error": None}
+            ), mock.patch.object(
+                run_chain, "call_orchestrated_subagent", side_effect=subagent
+            ), mock.patch.object(
+                run_chain, "run_route", return_value={"route": "only", "exit": 0, "error": None}
+            ), mock.patch.object(run_chain, "make_patch") as patch:
+                def fake_patch(base, workspace, path):
+                    path.write_text("diff", encoding="utf-8")
+                    return path, ["README.md"]
+                patch.side_effect = fake_patch
+                self.assertEqual(run_chain._main(argv), 1)
+            self.assertFalse((out / "patch.diff").exists())
+            meta = json.loads((out / "meta.json").read_text())
+            self.assertIn("independent review rejected", meta["attempts"][-1]["error"])
+
+    def test_route_uses_structured_429_from_usage(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            (out / "usage-r.json").write_text(json.dumps({
+                "failure": 'HTTP 429: {"status":429,"title":"Too Many Requests"}',
+                "api_calls": 52,
+                "completed": False,
+                "failed": True,
+                "turn_exit_reason": None,
+            }))
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), mock.patch.object(
+                run_chain, "reset_workspace"
+            ), mock.patch.object(run_chain.subprocess, "run") as proc:
+                proc.return_value = subprocess.CompletedProcess(args=[], returncode=2, stdout="", stderr="prompt tail")
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertEqual(attempt["exit"], 2)
+            self.assertEqual(attempt["api_calls"], 52)
+            self.assertTrue(attempt["failed"])
+            self.assertIn("HTTP 429", attempt["error"])
+            self.assertNotIn("prompt tail", attempt["error"])
 
     def test_run_route_redacts_secret_with_keyword_arg(self) -> None:
         """redact(extra_secrets=...) — позиционный вызов падал TypeError в прогоне."""

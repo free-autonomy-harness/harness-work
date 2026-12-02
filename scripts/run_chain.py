@@ -31,6 +31,11 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.redact import redact  # noqa: E402
+from scripts.subagent_protocol import (  # noqa: E402
+    SubagentRequest,
+    read_response,
+    write_request,
+)
 
 DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"
 NVIDIA_KIMI_K31_PRO = "moonshotai/kimi-k3.1-pro"
@@ -43,7 +48,9 @@ PREFLIGHT_PROMPT = "What is 2 + 2? Reply with only the number."
 PREFLIGHT_ONCE = Path(__file__).with_name("preflight_once.py")
 HEARTBEAT_SECONDS = 60
 HANDOFF_STATE_CHARS = 6000
-HANDOFF_LOG_CHARS = 4000
+HANDOFF_LOG_CHARS = 2000
+HANDOFF_RESERVE_SECONDS = 60
+SUBAGENT_RESULT_CHARS = 8000
 
 # Сгенерированные каталоги не являются исходниками: не попадают ни в патч,
 # ни в verify-worktree (иначе проверки видят 17k файлов node_modules).
@@ -59,6 +66,7 @@ RSYNC_EXCLUDES = [
     # Иначе response с текстом задачи может уехать в PR.
     "--exclude", "harness-subagent-request.json",
     "--exclude", "harness-subagent-response.json",
+    "--exclude", ".harness-subagents/",
 ]
 
 ALLOWED_NVIDIA_MODELS = {
@@ -199,13 +207,16 @@ def activity_snapshot(workspace: Path, out_dir: Path) -> dict[str, Any]:
     for root_path in (workspace, out_dir):
         if not root_path.exists():
             continue
-        for root, dirs, files in os.walk(root_path):
-            dirs[:] = [name for name in dirs if name not in skipped]
-            for name in files:
-                try:
-                    latest = max(latest, (Path(root) / name).stat().st_mtime)
-                except OSError:
+        try:
+            latest = max(latest, root_path.stat().st_mtime)
+            # Только непосредственные children: heartbeat раз в минуту не должен
+            # обходить весь большой frontend/workspace.
+            for child in os.scandir(root_path):
+                if child.name in skipped:
                     continue
+                latest = max(latest, child.stat(follow_symlinks=False).st_mtime)
+        except OSError:
+            continue
     now = time.time()
     stamp = latest or now
     return {
@@ -384,6 +395,27 @@ def verify_patch(
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def read_route_usage(out_dir: Path, route_name: str) -> dict[str, Any]:
+    """Структурированный результат Hermes вместо случайного хвоста stderr."""
+    path = out_dir / f"usage-{route_name}.json"
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {
+        key: data[key]
+        for key in (
+            "failure", "api_calls", "completed", "failed", "partial",
+            "turn_exit_reason", "session_id",
+        )
+        if key in data
+    }
+
+
 def docker_command(
     route: dict[str, Any],
     *,
@@ -421,6 +453,7 @@ def docker_command(
     cmd = [
         "docker",
         "run",
+        "--init",
         "--rm",
         "--name",
         container_name,
@@ -475,9 +508,13 @@ def run_route(
     timeout: int,
     image: str,
     reset: bool = True,
+    deadline: float | None = None,
+    route_id: str = "",
 ) -> dict[str, Any]:
-    # Per-route timeout (timeout_seconds в chain) важнее глобального.
+    # Per-route deadline включает обязательных сабагентов и основной вызов.
     timeout = int(route.get("timeout_seconds") or timeout)
+    if deadline is not None:
+        timeout = max(1, min(timeout, int(deadline - time.monotonic())))
     if reset or not workspace.exists():
         reset_workspace(base, workspace)
     env_values = route_environment(route)
@@ -485,6 +522,9 @@ def run_route(
     # uploaded harness-output artifact (gitleaks only scans workspace).
     runner_temp = Path(os.environ.get("RUNNER_TEMP", "/tmp"))
     env_file = runner_temp / f"harness-env-{route['name']}-{uuid.uuid4().hex[:8]}.tmp"
+    env_values["HARNESS_ROUTE_ID"] = route_id or str(route["name"])
+    if deadline is not None:
+        env_values["HARNESS_ROUTE_DEADLINE"] = str(time.time() + timeout)
     env_file.write_text("".join(f"{k}={v}\n" for k, v in env_values.items()), encoding="utf-8")
     env_file.chmod(0o600)
     container_name = f"harness-{uuid.uuid4().hex[:12]}"
@@ -508,18 +548,25 @@ def run_route(
             redact(output, extra_secrets=list(env_values.values())), encoding="utf-8"
         )
         if proc.returncode != 0:
+            usage = read_route_usage(out_dir, str(route["name"]))
+            failure = str(usage.get("failure") or "").strip()
+            error = (
+                f"exit {proc.returncode}: {failure}"
+                if failure else
+                f"exit {proc.returncode}: "
+                f"{redact(proc.stderr[-1000:], extra_secrets=list(env_values.values()))}"
+            )
             return {
                 **activity_snapshot(workspace, out_dir),
+                **usage,
                 "route": route["name"],
                 "exit": proc.returncode,
                 "duration_s": duration,
-                "error": (
-                    f"exit {proc.returncode}: "
-                    f"{redact(proc.stderr[-2000:], extra_secrets=list(env_values.values()))}"
-                ),
+                "error": error,
             }
         return {
             **activity_snapshot(workspace, out_dir),
+            **read_route_usage(out_dir, str(route["name"])),
             "route": route["name"],
             "exit": 0,
             "duration_s": duration,
@@ -558,6 +605,119 @@ def run_route(
     finally:
         heartbeat_stop.set()
         env_file.unlink(missing_ok=True)
+
+
+def repository_context(base: Path, workspace: Path, prompt: str, *, limit: int = 30000) -> str:
+    """Bounded read-only контекст для orchestrator subagents, без shell tools."""
+    root = workspace if workspace.exists() else base
+    priority = (
+        "README.md", "package.json", "vite.config.ts", "vite.config.js",
+        "index.html", "src/main.tsx", "src/App.tsx", "api/chat.ts",
+    )
+    files: list[Path] = []
+    for name in priority:
+        path = root / name
+        if path.is_file():
+            files.append(path)
+    for current, dirs, names in os.walk(root):
+        dirs[:] = sorted(
+            name for name in dirs
+            if name not in {".git", "node_modules", "dist", "build", "coverage", ".harness-subagents"}
+        )
+        for name in sorted(names):
+            path = Path(current) / name
+            if path in files or name.startswith(".env"):
+                continue
+            if path.suffix.lower() in {".ts", ".tsx", ".js", ".jsx", ".json", ".md", ".yml", ".yaml", ".css", ".html"}:
+                files.append(path)
+            if len(files) >= 120:
+                break
+        if len(files) >= 120:
+            break
+    parts = [f"Task summary (truncated):\n{prompt[:6000]}", "Repository files:"]
+    used = 0
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")[:4000]
+        except OSError:
+            continue
+        rel = path.relative_to(root)
+        block = f"\n--- {rel} ---\n{text}"
+        if used + len(block) > limit:
+            break
+        parts.append(block)
+        used += len(block)
+    return redact("\n".join(parts))[:limit]
+
+
+def orchestrator_entries(out_dir: Path) -> list[dict[str, Any]]:
+    path = out_dir / "orchestrator.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return []
+    return data if isinstance(data, list) else []
+
+
+def record_orchestrator(out_dir: Path, entry: dict[str, Any]) -> None:
+    entries = orchestrator_entries(out_dir)
+    entries.append(entry)
+    tmp = out_dir / "orchestrator.tmp"
+    tmp.write_text(json.dumps(entries, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    os.replace(tmp, out_dir / "orchestrator.json")
+
+
+def call_orchestrated_subagent(
+    workspace: Path,
+    out_dir: Path,
+    *,
+    kind: str,
+    task: str,
+    context: str,
+    route_id: str,
+    deadline: float,
+) -> dict[str, Any]:
+    request = SubagentRequest.create(
+        kind,
+        task,
+        context=context,
+        route_id=route_id,
+        deadline_epoch=time.time() + max(0.0, deadline - time.monotonic()),
+    )
+    write_request(workspace, request)
+    while time.monotonic() < deadline:
+        response = read_response(workspace, request.id)
+        if response and response.id == request.id and response.route_id == route_id:
+            result = {
+                "id": request.id,
+                "type": kind,
+                "route_id": route_id,
+                "status": response.status,
+                "result": response.result[:SUBAGENT_RESULT_CHARS],
+                "error": response.error,
+            }
+            record_orchestrator(out_dir, result)
+            return result
+        time.sleep(0.2)
+    result = {
+        "id": request.id,
+        "type": kind,
+        "route_id": route_id,
+        "status": "failed",
+        "result": "",
+        "error": "deadline waiting for orchestrator subagent",
+    }
+    record_orchestrator(out_dir, result)
+    return result
+
+
+def orchestrator_prompt(entries: list[dict[str, Any]], *, kinds: tuple[str, ...] = ("explore", "review")) -> str:
+    parts = []
+    for entry in entries:
+        if entry.get("type") not in kinds or entry.get("status") != "completed":
+            continue
+        parts.append(f"[{entry['type']}]\n{str(entry.get('result') or '')[:SUBAGENT_RESULT_CHARS]}")
+    return "\n\n".join(parts)
 
 
 def build_handoff(
@@ -614,6 +774,7 @@ def build_handoff(
         "patch_error": patch_error,
         "log_route": log_route,
         "log_tail": log_tail,
+        "subagent_results": orchestrator_entries(out_dir),
     }
     (out_dir / "handoff.json").write_text(
         json.dumps(handoff, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
@@ -642,6 +803,9 @@ def prompt_with_handoff(prompt: str, handoff: dict[str, Any]) -> str:
         sections.append(f"Ошибка при подготовке списка изменений: {handoff['patch_error']}")
     if handoff.get("state"):
         sections += ["Содержимое `harness-state.json` (ограничено):", str(handoff["state"])]
+    subagent_results = orchestrator_prompt(handoff.get("subagent_results") or [])
+    if subagent_results:
+        sections += ["Результаты предыдущих explore/review subagents:", subagent_results]
     if handoff.get("log_tail"):
         sections += [
             f"Последние {HANDOFF_LOG_CHARS} символов лога `{handoff['log_route']}`"
@@ -767,6 +931,49 @@ def _main(argv: list[str] | None = None) -> int:
             handoff = build_handoff(base, workspace, out_dir, attempts)
             route_prompt = prompt_with_handoff(prompt, handoff)
             reset = False
+        if reset or not workspace.exists():
+            # Explore должен видеть чистый checkout; повторный reset в run_route
+            # затем не удаляет его queue/response.
+            reset_workspace(base, workspace)
+            reset = False
+
+        route_id = f"{route['name']}-{uuid.uuid4().hex[:8]}"
+        deadline = time.monotonic() + int(route.get("timeout_seconds") or args.timeout)
+        previous_explore = orchestrator_prompt(orchestrator_entries(out_dir), kinds=("explore",))
+        if previous_explore:
+            explore_text = previous_explore
+        else:
+            explore = call_orchestrated_subagent(
+                workspace,
+                out_dir,
+                kind="explore",
+                task=(
+                    "Read the bounded repository evidence. Identify relevant files, "
+                    "deployment/runtime constraints and concrete checks for this task. "
+                    "Do not edit anything and do not invent unverified facts."
+                ),
+                context=repository_context(base, workspace, prompt),
+                route_id=route_id,
+                deadline=deadline - HANDOFF_RESERVE_SECONDS,
+            )
+            if explore.get("status") != "completed" or not str(explore.get("result") or "").strip():
+                attempt = {
+                    "kind": "route",
+                    "route": route["name"],
+                    "model": route["model"],
+                    "exit": None,
+                    "error": f"explore subagent failed: {explore.get('error') or 'empty result'}",
+                }
+                attempts.append(attempt)
+                log(attempt["error"])
+                continue
+            explore_text = str(explore["result"])
+        route_prompt += (
+            "\n\n## Mandatory orchestrator explore (read-only)\n\n"
+            + explore_text
+            + "\n\nИспользуй это как улики, но проверяй их по реальному workspace. "
+            "Дополнительные subagents вызывай через protocol ниже."
+        )
         try:
             attempt = run_route(
                 route,
@@ -777,6 +984,8 @@ def _main(argv: list[str] | None = None) -> int:
                 timeout=args.timeout,
                 image=args.image,
                 reset=reset,
+                deadline=deadline - HANDOFF_RESERVE_SECONDS,
+                route_id=route_id,
             )
         except ChainError as exc:
             attempt = {
@@ -820,6 +1029,34 @@ def _main(argv: list[str] | None = None) -> int:
                 # Патч отклонён: не оставляем его в артефакте для publish.
                 patch_path.unlink(missing_ok=True)
                 continue
+
+        review = call_orchestrated_subagent(
+            workspace,
+            out_dir,
+            kind="review",
+            task=(
+                "Independently review the accumulated patch and verification evidence. "
+                "First line must be PASS or FAIL. Reject concrete correctness, security, "
+                "deployment or unmet Done-when blockers; do not invent checks."
+            ),
+            context=(
+                f"Changed files: {files}\n"
+                f"Verify results: {json.dumps(attempt.get('verify') or [], ensure_ascii=False)}\n"
+                f"Patch (bounded):\n{patch_path.read_text(encoding='utf-8', errors='replace')[:20000]}"
+            ),
+            route_id=route_id,
+            deadline=deadline - HANDOFF_RESERVE_SECONDS,
+        )
+        attempt["review"] = review
+        review_text = str(review.get("result") or "").strip()
+        if review.get("status") != "completed" or not review_text.upper().startswith("PASS"):
+            attempt["error"] = (
+                "independent review rejected patch: "
+                + (review.get("error") or review_text[:500] or "no PASS verdict")
+            )
+            patch_path.unlink(missing_ok=True)
+            log(attempt["error"])
+            continue
 
         usage = out_dir / f"usage-{route['name']}.json"
         if usage.exists():
