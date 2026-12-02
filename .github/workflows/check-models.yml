@@ -1,25 +1,52 @@
 name: work / check-models
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: >-
+          preflight — только проверка endpoint/model ID;
+          full — полный smoke через Hermes-образ (проверяет и новый вызов
+          chat --oneshot --format stream-json, и откат на -z).
+        type: choice
+        options:
+          - preflight
+          - full
+        default: preflight
+      route:
+        description: "Один маршрут из model_chain.json (пусто = все)"
+        type: string
+        default: ""
 
 permissions:
   contents: read
   actions: write
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - id: plan
+        env:
+          ROUTE: ${{ inputs.route }}
+        run: |
+          ALL='["kimi-k31-pro-nvidia","mistral-large-4-nvidia","glm-5.3-flash-nvidia","minimax-m3.1-flash-nvidia","nemotron-super-vl-nvidia"]'
+          if [ -n "$ROUTE" ]; then
+            echo "matrix=[\"$ROUTE\"]" >> "$GITHUB_OUTPUT"
+          else
+            echo "matrix=$ALL" >> "$GITHUB_OUTPUT"
+          fi
+
   smoke:
+    needs: plan
     runs-on: ubuntu-latest
     timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:
-        route:
-          # Маршруты должны совпадать с scripts/model_chain.json.
-          - kimi-k31-pro-nvidia
-          - mistral-large-4-nvidia
-          - glm-5.3-flash-nvidia
-          - minimax-m3.1-flash-nvidia
-          - nemotron-super-vl-nvidia
+        route: ${{ fromJSON(needs.plan.outputs.matrix) }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -32,10 +59,18 @@ jobs:
         run: |
           set +e
           # Живой endpoint + точный model ID, максимум 5 минут, как preflight в work/agent.
-          python3 scripts/smoke_model.py --route "${{ matrix.route }}" \
-            --preflight \
-            --timeout "${{ vars.HERMES_SMOKE_TIMEOUT_SECONDS || '300' }}" \
-            --json-out "result-${{ matrix.route }}.json"
+          if [ "${{ inputs.mode }}" = "preflight" ]; then
+            python3 scripts/smoke_model.py --route "${{ matrix.route }}" \
+              --preflight \
+              --timeout "${{ vars.HERMES_SMOKE_TIMEOUT_SECONDS || '300' }}" \
+              --json-out "result-${{ matrix.route }}.json"
+          else
+            # Полный smoke через образ: проверяет реальный вызов Hermes,
+            # захват транскрипта и откат на legacy-режим.
+            python3 scripts/smoke_model.py --route "${{ matrix.route }}" \
+              --timeout "${{ vars.HERMES_SMOKE_TIMEOUT_SECONDS || '300' }}" \
+              --json-out "result-${{ matrix.route }}.json"
+          fi
           rc=$?
           set -e
           cat "result-${{ matrix.route }}.json"
@@ -50,7 +85,7 @@ jobs:
           retention-days: 7
 
   gate:
-    needs: smoke
+    needs: [plan, smoke]
     if: always()
     runs-on: ubuntu-latest
     timeout-minutes: 5
