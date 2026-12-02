@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -52,6 +53,11 @@ HEARTBEAT_SECONDS = 60
 # этого один «молчащий» маршрут съедал почти час (в прогоне #13: два маршрута
 # по 59 минут без единой строки вывода).
 ROUTE_IDLE_SECONDS = int(os.environ.get("HARNESS_ROUTE_IDLE_SECONDS", "1200"))
+# Общий бюджет цепочки: сумма маршрутов не должна съедать лимит job'а.
+# Если цепочка упирается в этот бюджет, она останавливается МЯГКО (шаг
+# Upload harness output ещё успевает отдать артефакт). При жёстком убийстве
+# job'а по timeout-minutes артефакта не будет вообще — это худший исход.
+CHAIN_BUDGET_SECONDS = int(os.environ.get("HARNESS_CHAIN_BUDGET_SECONDS", "0"))
 HANDOFF_STATE_CHARS = 6000
 HANDOFF_LOG_CHARS = 2000
 HANDOFF_RESERVE_SECONDS = 60
@@ -240,6 +246,22 @@ def kill_container(container_name: str) -> bool:
         capture_output=True,
     )
     return proc.returncode == 0 and bool(proc.stdout.strip())
+
+
+def signal_hint(returncode: int | None) -> str:
+    """Читаемое имя сигнала вместо голого кода возврата.
+
+    В прогоне #13 nemotron умер с «exit 143: .223» — хвост stderr был
+    мусором, а причина (SIGTERM) не читалась. Теперь код 128+N
+    расшифровывается явно.
+    """
+    if not returncode or returncode < 128:
+        return ""
+    try:
+        name = signal.Signals(returncode - 128).name
+    except ValueError:
+        return ""
+    return f"terminated by {name} (exit {returncode}); "
 
 
 def start_heartbeat(
@@ -618,7 +640,7 @@ def run_route(
                 error = (
                     f"exit {proc.returncode}: {failure}"
                     if failure else
-                    f"exit {proc.returncode}: "
+                    f"exit {proc.returncode}: " + signal_hint(proc.returncode) +
                     f"{redact(proc.stderr[-1000:], extra_secrets=list(env_values.values()))}"
                 )
             return {
@@ -994,7 +1016,20 @@ def _main(argv: list[str] | None = None) -> int:
     # отличаем это от «модель не успела доделать» — такой результат отдаём
     # как частичный.
     gate_rejected = False
+    chain_started = time.monotonic()
     for index, route in enumerate(available_routes):
+        budget_left = 0
+        if CHAIN_BUDGET_SECONDS:
+            budget_left = int(CHAIN_BUDGET_SECONDS - (time.monotonic() - chain_started))
+            if budget_left <= HANDOFF_RESERVE_SECONDS:
+                # Мягкая остановка: до лимита job'а ещё есть время, значит
+                # артефакт успеет загрузиться, а накопленная работа — попасть
+                # в partial-патч.
+                log(
+                    f"chain budget exhausted ({CHAIN_BUDGET_SECONDS}s), "
+                    f"stopping before route {route['name']}"
+                )
+                break
         log(f"try {route['name']} ({route['provider']}/{route['model']})")
         try:
             preflight = preflight_route(route)
@@ -1029,7 +1064,12 @@ def _main(argv: list[str] | None = None) -> int:
             reset = False
 
         route_id = f"{route['name']}-{uuid.uuid4().hex[:8]}"
-        deadline = time.monotonic() + int(route.get("timeout_seconds") or args.timeout)
+        route_timeout = int(route.get("timeout_seconds") or args.timeout)
+        if budget_left:
+            # Маршрут не может выйти за общий бюджет цепочки: иначе последний
+            # маршрут упирается в лимит job'а и артефакт не загружается.
+            route_timeout = min(route_timeout, budget_left)
+        deadline = time.monotonic() + route_timeout
         previous_explore = orchestrator_prompt(orchestrator_entries(out_dir), kinds=("explore",))
         if previous_explore:
             explore_text = previous_explore

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
 import run_chain  # noqa: E402
@@ -47,8 +49,80 @@ class ChainTest(unittest.TestCase):
         )
         self.assertEqual(
             [r["timeout_seconds"] for r in chain],
-            [7200, 5400, 3600, 3600, 3600],
+            [3900, 3900, 3900, 3900, 3900],
         )
+
+    def test_route_budgets_fit_into_job_timeout(self) -> None:
+        """Сумма бюджетов маршрутов должна влезать в лимит job'а.
+
+        Иначе цепочка умирает по timeout-minutes, шаг Upload harness output не
+        выполняется, и вся работа пропадает без артефакта.
+        """
+        chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
+        workflow = (ROOT / ".github" / "workflows" / "agent.yml").read_text(encoding="utf-8")
+        match = re.search(r"timeout-minutes:\s*\$\{\{\s*vars\.HARNESS_AGENT_TIMEOUT_MINUTES\s*\|\|\s*(\d+)", workflow)
+        self.assertIsNotNone(match, "agent.yml: не найден лимит job'а в минутах")
+        job_minutes = int(match.group(1))
+        total = sum(int(r["timeout_seconds"]) for r in chain)
+        self.assertLess(
+            total / 60,
+            job_minutes,
+            f"сумма бюджетов маршрутов {total / 60:.0f} мин >= лимита job'а {job_minutes} мин",
+        )
+        # Общий бюджет цепочки — тоже меньше лимита job'а: он нужен, чтобы
+        # цепочка остановилась мягко и отдала артефакт.
+        budget_match = re.search(r'HARNESS_CHAIN_BUDGET_SECONDS:\s*"(\d+)"', workflow)
+        self.assertIsNotNone(budget_match, "agent.yml: не задан HARNESS_CHAIN_BUDGET_SECONDS")
+        budget = int(budget_match.group(1))
+        self.assertLess(budget / 60, job_minutes)
+        self.assertGreaterEqual(
+            budget,
+            total,
+            "бюджет цепочки меньше суммы маршрутов — лишние маршруты не доедут",
+        )
+
+    def test_chain_budget_stops_before_next_route(self) -> None:
+        """Общий бюджет цепочки: маршрут за пределами бюджета не стартует."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            prompt_file = root / "prompt.txt"
+            prompt_file.write_text("do the task", encoding="utf-8")
+            chain_file = root / "chain.json"
+            chain_file.write_text(json.dumps([{
+                "name": "only", "provider": "nvidia", "model": run_chain.NVIDIA_GLM53_FLASH,
+                "key_env": "NVIDIA_API_KEY", "timeout_seconds": 3600,
+            }]), encoding="utf-8")
+            argv = [
+                "--chain", str(chain_file), "--prompt", str(prompt_file),
+                "--base", str(base), "--workspace", str(workspace), "--out", str(out),
+                "--target", "sandbox", "--issue", "13", "--base-sha", "a" * 40,
+            ]
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "CHAIN_BUDGET_SECONDS", 1), \
+                    mock.patch.object(run_chain, "preflight_route") as preflight, \
+                    mock.patch.object(run_chain, "run_route") as runner:
+                self.assertEqual(run_chain._main(argv), 1)
+            preflight.assert_not_called()
+            runner.assert_not_called()
+            meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
+            self.assertEqual(meta["status"], "failed")
+
+    def test_signal_hint_names_terminating_signal(self) -> None:
+        self.assertIn("SIGTERM", run_chain.signal_hint(143))
+        self.assertIn("SIGKILL", run_chain.signal_hint(137))
+        self.assertEqual(run_chain.signal_hint(2), "")
+        self.assertEqual(run_chain.signal_hint(None), "")
 
     def test_nvidia_allowed_models(self) -> None:
         allowed = run_chain.ALLOWED_NVIDIA_MODELS

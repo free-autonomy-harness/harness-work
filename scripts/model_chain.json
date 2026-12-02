@@ -4,7 +4,7 @@
     "provider": "nvidia",
     "model": "moonshotai/kimi-k3.1-pro",
     "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 7200,
+    "timeout_seconds": 3900,
     "preflight_params": {
       "max_tokens": 16384,
       "seed": 0,
@@ -16,7 +16,7 @@
     "provider": "nvidia",
     "model": "mistralai/mistral-large-4-1t-a52b",
     "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 5400,
+    "timeout_seconds": 3900,
     "preflight_params": {
       "max_tokens": 4096,
       "temperature": 0.5,
@@ -31,7 +31,7 @@
     "provider": "nvidia",
     "model": "z-ai/glm-5.3-flash",
     "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 3600,
+    "timeout_seconds": 3900,
     "preflight_params": {
       "max_tokens": 1024,
       "temperature": 0.5,
@@ -46,7 +46,7 @@
     "provider": "nvidia",
     "model": "minimaxai/minimax-m3.1-flash",
     "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 3600,
+    "timeout_seconds": 3900,
     "preflight_params": {
       "max_tokens": 16384,
       "seed": 0,
@@ -59,7 +59,7 @@
     "provider": "nvidia",
     "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 3600,
+    "timeout_seconds": 3900,
     "preflight_params": {
       "temperature": 1,
       "top_p": 0.95
