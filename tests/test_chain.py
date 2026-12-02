@@ -118,6 +118,122 @@ class ChainTest(unittest.TestCase):
             meta = json.loads((out / "meta.json").read_text(encoding="utf-8"))
             self.assertEqual(meta["status"], "failed")
 
+    def test_stream_json_transcript_is_parsed_and_summarized(self) -> None:
+        stdout = "\n".join([
+            json.dumps({"type": "system", "subtype": "init", "model": "m", "session_id": "s1"}),
+            json.dumps({"type": "tool_use", "name": "write_file"}),
+            json.dumps({"type": "tool_result", "name": "write_file", "output": "ok"}),
+            json.dumps({"type": "tool_result", "name": "terminal", "output": "boom", "is_error": True}),
+            json.dumps({"type": "result", "session_id": "s1", "exit_code": 1, "text": "готово частично",
+                        "error": "Response remained truncated"}),
+        ])
+        events = run_chain.parse_stream_json(stdout)
+        self.assertEqual(len(events), 5)
+        self.assertTrue(run_chain.transcript_started(events))
+        summary = run_chain.summarize_transcript(events)
+        self.assertIn("write_file", summary)
+        self.assertIn("tool error", summary)
+        self.assertIn("Response remained truncated", summary)
+        self.assertIn("готово частично", summary)
+
+    def test_transcript_not_started_when_call_fails_before_agent(self) -> None:
+        self.assertFalse(run_chain.transcript_started([]))
+        self.assertFalse(
+            run_chain.transcript_started([{"type": "text", "text": "partial"}])
+        )
+
+    def test_run_route_falls_back_to_legacy_when_transcript_mode_fails(self) -> None:
+        """Старый образ не умеет stream-json: маршрут не должен теряться."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                if len(calls) == 1:
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=2, stdout="", stderr="unknown option --format",
+                    )
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout="", stderr="",
+                )
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain.subprocess, "run", side_effect=fake_run):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertEqual(len(calls), 2)
+            self.assertIn("--format", calls[0])
+            self.assertIn("stream-json", calls[0])
+            self.assertIn("-z", calls[1])
+            self.assertEqual(attempt["exit"], 0)
+
+    def test_run_route_does_not_retry_legacy_after_agent_started(self) -> None:
+        """Если агент стартовал, повторять нельзя: работа уже идёт."""
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            out = root / "out"
+            out.mkdir()
+            route = {"name": "r", "provider": "nvidia", "model": "m", "key_env": "NVIDIA_API_KEY"}
+            stdout = json.dumps({"type": "system", "subtype": "init", "model": "m"})
+            calls: list[list[str]] = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=1, stdout=stdout, stderr="boom",
+                )
+
+            with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
+                    mock.patch.object(run_chain, "reset_workspace"), \
+                    mock.patch.object(run_chain.subprocess, "run", side_effect=fake_run):
+                attempt = run_chain.run_route(
+                    route, prompt="p", base=root / "base", workspace=root / "ws",
+                    out_dir=out, timeout=10, image="img",
+                )
+            self.assertEqual(len(calls), 1)
+            self.assertEqual(attempt["exit"], 1)
+            # Выжимка транскрипта попадает в отчёт маршрута.
+            self.assertIn("init", attempt["transcript"])
+            self.assertTrue((out / "route-r.jsonl").exists())
+            self.assertTrue((out / "route-r.log").exists())
+
+    def test_handoff_carries_transcript_not_only_docker_noise(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            base = root / "base"
+            workspace = root / "workspace"
+            out = root / "out"
+            out.mkdir()
+            base.mkdir()
+            git(base, "init", "-q")
+            git(base, "config", "user.name", "test")
+            git(base, "config", "user.email", "test@local")
+            (base / "README.md").write_text("base\n", encoding="utf-8")
+            git(base, "add", "-A")
+            git(base, "commit", "-qm", "base")
+            run_chain.reset_workspace(base, workspace)
+            (workspace / "README.md").write_text("partial\n", encoding="utf-8")
+            (out / "route-first.log").write_text("docker noise only\n", encoding="utf-8")
+            attempts = [{
+                "route": "first",
+                "model": "m",
+                "exit": 2,
+                "error": "exit 2: truncated",
+                "transcript": "tools: write_filex2\nresult exit_code=1",
+            }]
+            handoff = run_chain.build_handoff(base, workspace, out, attempts)
+            self.assertIn("write_file", handoff["transcript"])
+            prompt = run_chain.prompt_with_handoff("task", handoff)
+            self.assertIn("write_file", prompt)
+            self.assertNotIn("docker noise only", prompt)
+
     def test_signal_hint_names_terminating_signal(self) -> None:
         self.assertIn("SIGTERM", run_chain.signal_hint(143))
         self.assertIn("SIGKILL", run_chain.signal_hint(137))

@@ -62,6 +62,8 @@ HANDOFF_STATE_CHARS = 6000
 HANDOFF_LOG_CHARS = 2000
 HANDOFF_RESERVE_SECONDS = 60
 SUBAGENT_RESULT_CHARS = 8000
+# Транскрипт маршрута не должен раздувать артефакт: 2 МБ с запасом.
+TRANSCRIPT_MAX_CHARS = 2_000_000
 
 # Сгенерированные каталоги не являются исходниками: не попадают ни в патч,
 # ни в verify-worktree (иначе проверки видят 17k файлов node_modules).
@@ -487,6 +489,127 @@ def read_route_usage(out_dir: Path, route_name: str) -> dict[str, Any]:
     }
 
 
+def parse_stream_json(stdout: str) -> list[dict[str, Any]]:
+    """Разобрать JSONL-транскрипт Hermes (`--format stream-json`).
+
+    Терминальное событие — `result`; `system` с subtype=init означает, что
+    агент вообще запустился. Отсутствие init — признак того, что вызов
+    упал на разборе аргументов (старый образ), а не на самой задаче.
+    """
+    events: list[dict[str, Any]] = []
+    for line in stdout.splitlines():
+        line = line.strip()
+        if not line or not line.startswith("{"):
+            continue
+        try:
+            data = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        if isinstance(data, dict):
+            events.append(data)
+    return events
+
+
+def transcript_started(events: list[dict[str, Any]]) -> bool:
+    """Агент реально стартовал (есть событие system/init)."""
+    return any(
+        str(event.get("type")) == "system" and str(event.get("subtype")) == "init"
+        for event in events
+    )
+
+
+def summarize_transcript(events: list[dict[str, Any]]) -> str:
+    """Человекочитаемая выжимка транскрипта: что модель делала и чем кончила."""
+    lines: list[str] = []
+    tools: list[str] = []
+    errors: list[str] = []
+    answer = ""
+    result_error = ""
+    exit_code: Any = None
+    for event in events:
+        kind = str(event.get("type") or "")
+        if kind == "system" and str(event.get("subtype")) == "init":
+            lines.append(
+                f"init: model={event.get('model')} session={event.get('session_id')}"
+            )
+        elif kind == "tool_use":
+            tools.append(str(event.get("name") or "?"))
+        elif kind == "tool_result":
+            if event.get("is_error"):
+                errors.append(
+                    f"tool {event.get('name')}: "
+                    f"{str(event.get('output') or '')[:300]}"
+                )
+        elif kind == "result":
+            answer = str(event.get("text") or "")
+            result_error = str(event.get("error") or "")
+            exit_code = event.get("exit_code")
+    if tools:
+        counts: dict[str, int] = {}
+        for name in tools:
+            counts[name] = counts.get(name, 0) + 1
+        lines.append(
+            "tools: "
+            + ", ".join(f"{name}x{count}" for name, count in sorted(counts.items()))
+        )
+    for item in errors[:10]:
+        lines.append(f"tool error: {item}")
+    lines.append(f"result exit_code={exit_code}")
+    if result_error:
+        lines.append(f"result error: {result_error[:500]}")
+    if answer:
+        lines.append("final answer:")
+        lines.append(answer[:4000])
+    return "\n".join(lines)
+
+
+def write_route_outputs(
+    out_dir: Path,
+    route_name: str,
+    *,
+    stdout: str,
+    stderr: str,
+    events: list[dict[str, Any]],
+    secrets: list[str],
+) -> str:
+    """Записать транскрипт и читаемый лог маршрута. Вернуть выжимку."""
+    summary = summarize_transcript(events)
+    jsonl_path = out_dir / f"route-{route_name}.jsonl"
+    try:
+        raw = redact(stdout, extra_secrets=secrets)
+        if len(raw) > TRANSCRIPT_MAX_CHARS:
+            raw = raw[:TRANSCRIPT_MAX_CHARS] + "\n… (транскрипт обрезан)\n"
+        jsonl_path.write_text(raw, encoding="utf-8")
+    except OSError:
+        pass
+    answer = ""
+    for event in events:
+        if str(event.get("type")) == "result" and event.get("text"):
+            answer = str(event.get("text"))
+            break
+    if answer:
+        try:
+            (out_dir / f"route-{route_name}-answer.md").write_text(
+                redact(answer, extra_secrets=secrets), encoding="utf-8"
+            )
+        except OSError:
+            pass
+    log_parts = []
+    if stderr.strip():
+        log_parts.append(redact(stderr, extra_secrets=secrets))
+    if summary.strip():
+        log_parts.append(summary)
+    if not log_parts:
+        log_parts.append("(no output)")
+    try:
+        (out_dir / f"route-{route_name}.log").write_text(
+            "\n".join(log_parts), encoding="utf-8"
+        )
+    except OSError:
+        pass
+    return summary
+
+
 def docker_command(
     route: dict[str, Any],
     *,
@@ -496,6 +619,7 @@ def docker_command(
     env_file: Path,
     image: str,
     container_name: str,
+    transcript: bool = True,
 ) -> list[str]:
     uid = os.getuid()
     gid = os.getgid()
@@ -503,10 +627,7 @@ def docker_command(
     egress_script = script_dir / "egress-allowlist.sh"
     provider = str(route["provider"])
     model = str(route["model"])
-    # Hermes command (what we would run directly)
-    hermes_cmd = [
-        "-z",
-        prompt,
+    common = [
         "--provider",
         provider,
         "-m",
@@ -520,6 +641,29 @@ def docker_command(
         "--usage-file",
         f"/out/usage-{route['name']}.json",
     ]
+    # Hermes command (what we would run directly).
+    #
+    # `hermes -z` по контракту печатает на stdout ТОЛЬКО финальный ответ, и
+    # ничего больше: в логе маршрута не было ни единой строки о том, что
+    # модель делала, а handoff следующему маршруту получался слепым.
+    # `chat --oneshot -q --format stream-json` отдаёт полный транскрипт
+    # (system/text/tool_use/tool_result/result) в JSONL.
+    #
+    # Откат: если pinned-образ не умеет новый режим, вызов падает ДО старта
+    # агента (нет события system/init) — тогда маршрут повторяется на старом
+    # `-z`. Подробности в run_route().
+    if transcript:
+        hermes_cmd = [
+            "chat",
+            "--oneshot",
+            "-q",
+            prompt,
+            "--format",
+            "stream-json",
+            *common,
+        ]
+    else:
+        hermes_cmd = ["-z", prompt, *common]
     # Wrap with egress allowlist entrypoint
     cmd = [
         "docker",
@@ -612,21 +756,44 @@ def run_route(
         idle_state=idle_state,
     )
     try:
-        cmd = docker_command(
-            route,
-            prompt=prompt,
-            workspace=workspace,
-            out_dir=out_dir,
-            env_file=env_file,
-            image=image,
-            container_name=container_name,
-        )
-        proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+        secrets = list(env_values.values())
+        proc = None
+        events: list[dict[str, Any]] = []
+        summary = ""
+        for attempt_mode in ("transcript", "legacy"):
+            cmd = docker_command(
+                route,
+                prompt=prompt,
+                workspace=workspace,
+                out_dir=out_dir,
+                env_file=env_file,
+                image=image,
+                container_name=container_name,
+                transcript=(attempt_mode == "transcript"),
+            )
+            proc = subprocess.run(cmd, text=True, capture_output=True, timeout=timeout)
+            events = parse_stream_json(proc.stdout)
+            summary = write_route_outputs(
+                out_dir,
+                str(route["name"]),
+                stdout=proc.stdout,
+                stderr=proc.stderr,
+                events=events,
+                secrets=secrets,
+            )
+            if attempt_mode == "legacy":
+                break
+            if proc.returncode == 0 or transcript_started(events):
+                break
+            # Агент не стартовал (нет system/init): вызов упал на разборе
+            # аргументов — значит pinned-образ не умеет stream-json. Откат на
+            # старый `-z`, чтобы не потерять маршрут целиком.
+            log(
+                f"route {route['name']}: transcript mode failed before agent start "
+                f"(exit {proc.returncode}), retrying with legacy -z"
+            )
+        assert proc is not None
         duration = round(time.monotonic() - started, 2)
-        output = proc.stdout + ("\n" + proc.stderr if proc.stderr else "")
-        log_path.write_text(
-            redact(output, extra_secrets=list(env_values.values())), encoding="utf-8"
-        )
         if proc.returncode != 0:
             usage = read_route_usage(out_dir, str(route["name"]))
             failure = str(usage.get("failure") or "").strip()
@@ -641,7 +808,7 @@ def run_route(
                     f"exit {proc.returncode}: {failure}"
                     if failure else
                     f"exit {proc.returncode}: " + signal_hint(proc.returncode) +
-                    f"{redact(proc.stderr[-1000:], extra_secrets=list(env_values.values()))}"
+                    f"{redact(proc.stderr[-1000:], extra_secrets=secrets)}"
                 )
             return {
                 **activity_snapshot(workspace, out_dir),
@@ -650,6 +817,7 @@ def run_route(
                 "exit": proc.returncode,
                 "duration_s": duration,
                 "idle_killed": bool(idle_state.get("killed")),
+                "transcript": summary[:2000],
                 "error": error,
             }
         return {
@@ -658,6 +826,7 @@ def run_route(
             "route": route["name"],
             "exit": 0,
             "duration_s": duration,
+            "transcript": summary[:2000],
             "error": None,
         }
     except subprocess.TimeoutExpired as exc:
@@ -668,12 +837,16 @@ def run_route(
             out = out.decode("utf-8", "replace")
         if isinstance(err, bytes):
             err = err.decode("utf-8", "replace")
-        log_path.write_text(
-            redact(
-                f"timeout after {timeout}s\n{out}\n{err}",
-                extra_secrets=list(env_values.values()),
-            ),
-            encoding="utf-8",
+        # Часть транскрипта, успевшая прийти до таймаута, — самое ценное:
+        # по ней видно, над чем модель работала в последние минуты.
+        events = parse_stream_json(out)
+        write_route_outputs(
+            out_dir,
+            str(route["name"]),
+            stdout=out,
+            stderr=f"timeout after {timeout}s\n{err}",
+            events=events,
+            secrets=list(env_values.values()),
         )
         return {
             **activity_snapshot(workspace, out_dir),
@@ -864,6 +1037,7 @@ def build_handoff(
 
     log_route = ""
     log_tail = ""
+    transcript = ""
     for attempt in reversed(attempts):
         route_name = str(attempt.get("route") or "")
         if not route_name:
@@ -873,6 +1047,7 @@ def build_handoff(
             continue
         log_route = route_name
         log_tail = redact(path.read_text(encoding="utf-8", errors="replace"))[-HANDOFF_LOG_CHARS:]
+        transcript = str(attempt.get("transcript") or "")[:HANDOFF_LOG_CHARS]
         break
 
     handoff = {
@@ -883,6 +1058,10 @@ def build_handoff(
         "patch_error": patch_error,
         "log_route": log_route,
         "log_tail": log_tail,
+        # Выжимка транскрипта: что модель реально делала (tool_use/result).
+        # Без неё handoff следующего маршрута был слепым: в логе маршрута
+        # лежал только docker-шум, потому что `hermes -z` молчит до конца.
+        "transcript": transcript,
         "subagent_results": orchestrator_entries(out_dir),
     }
     (out_dir / "handoff.json").write_text(
@@ -915,7 +1094,13 @@ def prompt_with_handoff(prompt: str, handoff: dict[str, Any]) -> str:
     subagent_results = orchestrator_prompt(handoff.get("subagent_results") or [])
     if subagent_results:
         sections += ["Результаты предыдущих explore/review subagents:", subagent_results]
-    if handoff.get("log_tail"):
+    if handoff.get("transcript"):
+        sections += [
+            f"Транскрипт предыдущего маршрута `{handoff.get('log_route')}` "
+            "(краткая выжимка: какие инструменты вызывались, чем закончилось):",
+            str(handoff["transcript"]),
+        ]
+    elif handoff.get("log_tail"):
         sections += [
             f"Последние {HANDOFF_LOG_CHARS} символов лога `{handoff['log_route']}`"
             " (redacted; это не полный transcript):",
