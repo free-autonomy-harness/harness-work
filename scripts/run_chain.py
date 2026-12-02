@@ -789,13 +789,14 @@ def run_route(
             )
             if attempt_mode == "legacy":
                 break
-            if proc.returncode == 0 or transcript_started(events):
+            if events:
+                # Транскрипт идёт — режим поддерживается образом.
                 break
-            # Агент не стартовал (нет system/init): вызов упал на разборе
-            # аргументов — значит pinned-образ не умеет stream-json. Откат на
-            # старый `-z`, чтобы не потерять маршрут целиком.
+            # Ни одного JSONL-события: образ не умеет stream-json (или Hermes
+            # не стартовал). Если бы агент стартовал, пришёл бы system/init.
+            # Откат на `-z`, чтобы не потерять финальный ответ маршрута.
             log(
-                f"route {route['name']}: transcript mode failed before agent start "
+                f"route {route['name']}: no transcript events "
                 f"(exit {proc.returncode}), retrying with legacy -z"
             )
         assert proc is not None

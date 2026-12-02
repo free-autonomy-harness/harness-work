@@ -143,7 +143,7 @@ class ChainTest(unittest.TestCase):
         )
 
     def test_run_route_falls_back_to_legacy_when_transcript_mode_fails(self) -> None:
-        """Старый образ не умеет stream-json: маршрут не должен теряться."""
+        """Образ без stream-json: маршрут не должен теряться."""
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             out = root / "out"
@@ -155,10 +155,10 @@ class ChainTest(unittest.TestCase):
                 calls.append(list(cmd))
                 if len(calls) == 1:
                     return subprocess.CompletedProcess(
-                        args=cmd, returncode=2, stdout="", stderr="unknown option --format",
+                        args=cmd, returncode=0, stdout="", stderr="",
                     )
                 return subprocess.CompletedProcess(
-                    args=cmd, returncode=0, stdout="", stderr="",
+                    args=cmd, returncode=0, stdout="OK", stderr="",
                 )
 
             with mock.patch.dict(os.environ, {"NVIDIA_API_KEY": "secret"}, clear=False), \
@@ -173,6 +173,8 @@ class ChainTest(unittest.TestCase):
             self.assertIn("stream-json", calls[0])
             self.assertIn("-z", calls[1])
             self.assertEqual(attempt["exit"], 0)
+            # Финальный ответ legacy-режима не потерян.
+            self.assertIn("OK", (out / "route-r-answer.md").read_text())
 
     def test_run_route_does_not_retry_legacy_after_agent_started(self) -> None:
         """Если агент стартовал, повторять нельзя: работа уже идёт."""

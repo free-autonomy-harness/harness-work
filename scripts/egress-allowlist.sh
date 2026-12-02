@@ -24,10 +24,12 @@ ORIGINAL_CMD=("$@")
 
 # The pinned Hermes image does not ship iptables, and this wrapper replaces the
 # image entrypoint, so install the tool while egress is still open.
+# Вывод apt уходит в stderr: stdout принадлежит Hermes, и мусор установки
+# не должен попадать в stdout агента (иначе в transcript/answer едет шум).
 if ! command -v iptables >/dev/null 2>&1; then
     log "Installing iptables (missing from the pinned Hermes image)..."
-    apt-get update -qq
-    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends iptables
+    apt-get update -qq >&2
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends iptables >&2
 fi
 
 # /init is bypassed by --entrypoint, so run the image's stage2 hook directly
