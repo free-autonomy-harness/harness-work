@@ -4,6 +4,7 @@ import json
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
@@ -88,6 +89,120 @@ class StructuredMemoryTest(unittest.TestCase):
 
     def test_empty_memory_has_stable_baseline_text(self) -> None:
         self.assertEqual(memory.render([]), "(подходящих опубликованных уроков нет)")
+
+
+class RetrievalEnforcementTest(unittest.TestCase):
+    """P1.2: TTL/outcomes/supersedes применяются при выборке (fail-closed)."""
+
+    NOW = datetime(2027, 1, 15, tzinfo=timezone.utc)
+
+    def retrieve(self, items, **kwargs):
+        report: dict = {}
+        found = memory.retrieve(
+            items,
+            target="sandbox",
+            title="Loading production Vite app",
+            body="Собранный dist на Pages",
+            task_type="frontend",
+            language="typescript",
+            now=self.NOW,
+            report=report,
+            **kwargs,
+        )
+        return found, report
+
+    def test_expired_lesson_is_not_returned(self) -> None:
+        # created 2026-12-02 + 30 дней = 2027-01-01 < now 2027-01-15.
+        found, report = self.retrieve([lesson(ttl_days=30)])
+        self.assertEqual(found, [])
+        self.assertEqual(report["skipped"], {"expired": 1})
+
+        # Свежий урок с тем же TTL жив.
+        fresh = lesson(id="fresh", created_at="2027-01-10T00:00:00Z", ttl_days=30)
+        found, report = self.retrieve([fresh])
+        self.assertEqual([item["id"] for item in found], ["fresh"])
+        self.assertNotIn("expired", report["skipped"])
+
+    def test_missing_ttl_is_informational_not_fatal(self) -> None:
+        found, report = self.retrieve([lesson()])
+        self.assertEqual([item["id"] for item in found], ["pages-source-only"])
+        self.assertEqual(report["informational"].get("no_ttl"), 1)
+
+    def test_superseded_lesson_is_not_returned(self) -> None:
+        newer = lesson(
+            id="pages-source-only-v2",
+            supersedes="pages-source-only",
+            created_at="2026-12-05T00:00:00Z",
+        )
+        found, report = self.retrieve([lesson(), newer])
+        self.assertEqual([item["id"] for item in found], ["pages-source-only-v2"])
+        self.assertEqual(report["skipped"], {"superseded": 1})
+
+    def test_superseding_lesson_with_invalid_date_does_not_supersede(self) -> None:
+        broken = lesson(
+            id="broken-replacement",
+            supersedes="pages-source-only",
+            created_at="not-a-date",
+        )
+        found, report = self.retrieve([lesson(), broken])
+        self.assertIn("pages-source-only", [item["id"] for item in found])
+        self.assertNotIn("superseded", report["skipped"])
+        self.assertEqual(report["skipped"].get("invalid"), 1)
+
+    def test_outcome_gates(self) -> None:
+        blocked = {
+            "negative": lesson(outcomes={"successes": 2, "negative": True}),
+            "reverted": lesson(outcomes={"successes": 1, "failures": 0, "reverted": True}),
+            "no_successes": lesson(outcomes={"successes": 0, "failures": 1}),
+        }
+        for name, item in blocked.items():
+            with self.subTest(name=name):
+                found, report = self.retrieve([item])
+                self.assertEqual(found, [])
+                self.assertEqual(report["skipped"], {"outcome_blocked": 1})
+
+        confirmed = lesson(outcomes={"successes": 1, "failures": 0})
+        found, report = self.retrieve([confirmed])
+        self.assertEqual([item["id"] for item in found], ["pages-source-only"])
+        self.assertNotIn("outcome_blocked", report["skipped"])
+
+        found, report = self.retrieve([lesson()])
+        self.assertEqual([item["id"] for item in found], ["pages-source-only"])
+        self.assertEqual(report["informational"].get("no_outcomes"), 1)
+
+    def test_invalid_created_at_is_fail_closed(self) -> None:
+        for bad in ("2026-12-02T00:00:00", "not-a-date", 12345):
+            with self.subTest(bad=bad):
+                found, report = self.retrieve([lesson(created_at=bad)])
+                self.assertEqual(found, [])
+                self.assertEqual(report["skipped"], {"invalid": 1})
+
+    def test_invalid_outcomes_schema_fails_snapshot_load(self) -> None:
+        bad = lesson(outcomes={"successes": "many"})
+        with self.assertRaises(ValueError):
+            memory.validate_lesson(bad)
+        bad_flag = lesson(outcomes={"successes": 1, "reverted": "yes"})
+        with self.assertRaises(ValueError):
+            memory.validate_lesson(bad_flag)
+
+    def test_mixed_snapshot_returns_only_eligible(self) -> None:
+        items = [
+            lesson(ttl_days=7),                                                        # expired
+            lesson(id="old-way", outcomes={"successes": 0}),                           # outcome_blocked
+            lesson(id="superseded-one"),                                               # superseded
+            lesson(
+                id="current-way",
+                supersedes="superseded-one",
+                created_at="2026-12-05T00:00:00Z",
+                outcomes={"successes": 2},
+            ),                                                                          # годен
+        ]
+        found, report = self.retrieve(items)
+        self.assertEqual([item["id"] for item in found], ["current-way"])
+        self.assertEqual(
+            report["skipped"],
+            {"expired": 1, "outcome_blocked": 1, "superseded": 1},
+        )
 
 
 if __name__ == "__main__":

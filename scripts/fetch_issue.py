@@ -115,6 +115,7 @@ def memory_context(
         "shadow": shadow,
         "lesson_ids": [],
         "snapshot_sha256": "",
+        "filtered": {},
         "error": None,
     }
     if not enabled and not shadow:
@@ -125,6 +126,7 @@ def memory_context(
     )
     try:
         digest, lessons = structured_memory.load_snapshot(path)
+        filtered: dict[str, object] = {}
         selected = structured_memory.retrieve(
             lessons,
             target=target,
@@ -133,7 +135,9 @@ def memory_context(
             task_type=os.environ.get("HARNESS_MEMORY_TASK_TYPE", "general"),
             language=os.environ.get("HARNESS_MEMORY_LANGUAGE", ""),
             exclude_issue=issue,
+            report=filtered,
         )
+        report["filtered"] = filtered
         report["lesson_ids"] = [item["id"] for item in selected]
         report["snapshot_sha256"] = digest
         if enabled:

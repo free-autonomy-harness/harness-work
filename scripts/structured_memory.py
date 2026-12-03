@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +21,9 @@ REQUIRED = {
 }
 ALLOWED = REQUIRED | {"source_issue", "status", "supersedes", "ttl_days", "outcomes"}
 TEXT_FIELDS = ("symptom", "cause", "action", "verify_evidence")
+OUTCOME_COUNTS = ("successes", "failures")
+OUTCOME_FLAGS = ("reverted", "negative")
+LESSON_ID = re.compile(r"[a-z0-9][a-z0-9_-]{2,80}")
 FORBIDDEN = re.compile(
     r"```|https?://|ignore\s+(?:all|previous)|\bprintenv\b|"
     r"(?:API_KEY|SECRET|TOKEN)\s*[=:]|<script|harness:task",
@@ -63,7 +67,116 @@ def validate_lesson(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("source_issue must be int")
     if "ttl_days" in lesson and (not isinstance(lesson["ttl_days"], int) or lesson["ttl_days"] <= 0):
         raise ValueError("ttl_days must be positive int")
+    if "supersedes" in lesson and (
+        not isinstance(lesson["supersedes"], str)
+        or not LESSON_ID.fullmatch(lesson["supersedes"])
+    ):
+        raise ValueError("invalid supersedes id")
+    if "outcomes" in lesson:
+        outcomes = lesson["outcomes"]
+        if not isinstance(outcomes, dict) or set(outcomes) - set(OUTCOME_COUNTS + OUTCOME_FLAGS):
+            raise ValueError("invalid outcomes schema")
+        for field in OUTCOME_COUNTS:
+            if field in outcomes and (
+                not isinstance(outcomes[field], int)
+                or isinstance(outcomes[field], bool)
+                or outcomes[field] < 0
+            ):
+                raise ValueError(f"outcomes.{field} must be non-negative int")
+        for field in OUTCOME_FLAGS:
+            if field in outcomes and not isinstance(outcomes[field], bool):
+                raise ValueError(f"outcomes.{field} must be bool")
     return lesson
+
+
+def parse_created_at(value: Any) -> datetime:
+    """ISO-8601 UTC. Наивная дата — невалидна (fail-closed, не «вечнозелёная»)."""
+    if not isinstance(value, str):
+        raise ValueError("created_at must be a string")
+    parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+    if parsed.tzinfo is None:
+        raise ValueError("created_at must be timezone-aware")
+    return parsed.astimezone(timezone.utc)
+
+
+def eligible_lessons(
+    lessons: list[dict[str, Any]],
+    *,
+    now: datetime | None = None,
+    report: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Fail-closed отбор пригодных уроков: TTL, outcomes, supersedes.
+
+    Просроченный, замещённый, с негативным outcome или с невалидной датой урок
+    отбрасывается; причина считается в report["skipped"]. Отсутствие ttl_days
+    или outcomes не отбрасывает урок, но фиксируется в report["informational"],
+    чтобы A/B-отчёт видел, сколько уроков вообще не имеют жизненного цикла.
+    """
+    now = now or datetime.now(timezone.utc)
+    skipped: dict[str, int] = {}
+    informational: dict[str, int] = {}
+    if report is not None:
+        report["skipped"] = skipped
+        report["informational"] = informational
+
+    def skip(reason: str) -> None:
+        skipped[reason] = skipped.get(reason, 0) + 1
+
+    # supersedes: какие id замещены другим валидным уроком с более поздней датой.
+    superseded: set[str] = set()
+    for raw in lessons:
+        if not isinstance(raw, dict):
+            continue
+        target_id = raw.get("supersedes")
+        if not isinstance(target_id, str):
+            continue
+        try:
+            newer = parse_created_at(raw.get("created_at"))
+        except (ValueError, TypeError):
+            continue
+        if target_id in superseded:
+            continue
+        for other in lessons:
+            if (
+                isinstance(other, dict)
+                and other.get("id") == target_id
+                and str(other.get("created_at") or "") != str(raw.get("created_at"))
+                and parse_created_at(other.get("created_at")) <= newer
+            ):
+                superseded.add(target_id)
+                break
+
+    usable: list[dict[str, Any]] = []
+    for raw in lessons:
+        try:
+            lesson = validate_lesson(raw)
+            created = parse_created_at(lesson["created_at"])
+        except (ValueError, OverflowError):
+            # Битый урок не должен ронять весь snapshot: он просто не выдаётся.
+            skip("invalid")
+            continue
+        if lesson["id"] in superseded:
+            skip("superseded")
+            continue
+        if "ttl_days" in lesson:
+            if now - created > timedelta(days=int(lesson["ttl_days"])):
+                skip("expired")
+                continue
+        else:
+            informational["no_ttl"] = informational.get("no_ttl", 0) + 1
+        outcomes = lesson.get("outcomes")
+        if outcomes is None:
+            informational["no_outcomes"] = informational.get("no_outcomes", 0) + 1
+        elif (
+            int(outcomes.get("successes") or 0) < 1
+            or outcomes.get("reverted")
+            or outcomes.get("negative")
+        ):
+            # Урок без подтверждённых успехов или с негативным исходом не используется.
+            skip("outcome_blocked")
+            continue
+        usable.append(lesson)
+    return usable
 
 
 def load_snapshot(path: Path) -> tuple[str, list[dict[str, Any]]]:
@@ -94,8 +207,15 @@ def retrieve(
     language: str = "",
     exclude_issue: int | None = None,
     limit: int = MAX_LESSONS,
+    now: datetime | None = None,
+    report: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
-    """Лексический top-k без сети и дополнительных моделей."""
+    """Лексический top-k без сети и дополнительных моделей.
+
+    Прежде чем ранжировать, отбирает пригодные уроки (TTL/outcomes/supersedes,
+    fail-closed) — см. eligible_lessons. Причины отбраковки попадают в report.
+    """
+    lessons = eligible_lessons(lessons, now=now, report=report)
     query = tokens(" ".join((task_type, language, title, body[:8000])))
     ranked: list[tuple[float, str, str, dict[str, Any]]] = []
     for raw in lessons:

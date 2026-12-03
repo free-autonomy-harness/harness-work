@@ -101,6 +101,10 @@ jobs:
           BASE_SHA: ${{ inputs.base_sha }}
           ISSUE_REPO: ${{ inputs.issue_repo }}
           VERIFY_JSON: ${{ inputs.verify_json }}
+          # P1.4 shadow: retrieval читает snapshot и пишет отчёт в memory.json,
+          # но prompt остаётся byte-identical baseline (уроки в промпт не идут).
+          # ENABLED включается отдельным шагом после A/B (см. план P1.3).
+          HARNESS_MEMORY_SHADOW: "true"
         run: |
           mkdir -p out
           python work/scripts/fetch_issue.py \
