@@ -250,6 +250,22 @@ class HtmlDigestTest(unittest.TestCase):
         self.assertLessEqual(len(digest), 5000)
 
 
+class ModelChainTest(unittest.TestCase):
+    def test_default_chain_models_exist_in_harness_chain(self) -> None:
+        """ID моделей должны совпадать с model_chain.json (без лишних префиксов).
+
+        Регрессия: префикс 'nvidia/' от OpenCode попадал в ID для API NVIDIA
+        (moonshotai/kimi-k3.1-pro превратился в nvidia/moonshotai/... -> 404).
+        """
+        chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
+        known = {route["model"] for route in chain}
+        for model in filter(None, tu.DEFAULT_MODEL_CHAIN.split(",")):
+            self.assertIn(model.strip(), known, model)
+
+    def test_review_budget_is_enough_for_reasoning_model(self) -> None:
+        self.assertGreaterEqual(tu.REVIEW_MAX_TOKENS, 4096)
+
+
 class ImageTest(unittest.TestCase):
     def test_image_data_url_roundtrip(self) -> None:
         import base64

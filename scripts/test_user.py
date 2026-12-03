@@ -162,7 +162,7 @@ def nvidia_vision_call(
         "model": model,
         "messages": [{"role": "user", "content": content}],
         "temperature": 0.2,
-        "max_tokens": 2048,
+        "max_tokens": REVIEW_MAX_TOKENS,
     }
     req = urllib.request.Request(
         NVIDIA_URL,
@@ -180,6 +180,13 @@ def nvidia_vision_call(
     choices = data.get("choices") or [{}]
     message = choices[0].get("message") or {}
     finish = str((choices[0].get("finish_reason") or "")).strip()
+    if finish == "length" and not str(message.get("content") or "").strip():
+        # reasoning-модель сожрала весь бюджет на мышление: это видно в логах.
+        print(
+            "[test-user] warning: finish_reason=length, content empty "
+            "(reasoning ate the budget)",
+            file=sys.stderr,
+        )
     print(
         f"[test-user] model={model} screenshots_attached={attached} "
         f"finish_reason={finish!r} content_len={len(str(message.get('content') or ''))}",
@@ -189,11 +196,14 @@ def nvidia_vision_call(
 
 
 DEFAULT_MODEL_CHAIN = (
-    "nvidia/nemotron-3.5-super-vl-120b-a12b,"      # vision: скриншоты
-    "nvidia/moonshotai/kimi-k3.1-pro,"             # текст: дайджест HTML
-    "nvidia/minimaxai/minimax-m3.1-flash,"
-    "nvidia/mistralai/mistral-large-4-1t-a52b,"
+    "nvidia/nemotron-3.5-super-vl-120b-a12b,"  # vision: скриншоты
+    "moonshotai/kimi-k3.1-pro,"                # текст: дайджест HTML
+    "minimaxai/minimax-m3.1-flash,"
+    "mistralai/mistral-large-4-1t-a52b,"
 )
+# Nemotron VL — reasoning-модель: при max_tokens=2048 всё съедало мышление
+# (finish_reason=length, content пустой). Даём запас.
+REVIEW_MAX_TOKENS = 6144
 
 
 def review_with_fallback(
