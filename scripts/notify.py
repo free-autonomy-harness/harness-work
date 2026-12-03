@@ -23,6 +23,22 @@ if str(ROOT) not in sys.path:
 
 from scripts.progress import MARKER, render, redact  # noqa: E402
 
+# cost_report лежит в одном каталоге с notify (P2.3): при запуске как
+# `python scripts/notify.py` каталог scripts/ и так sys.path[0], но при
+# импорте notify как модуля (python -m scripts.notify) его в sys.path нет.
+SCRIPTS_DIR = Path(__file__).resolve().parent
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+try:
+    from cost_report import render_markdown, summarize  # noqa: E402
+except Exception as exc:  # noqa: BLE001
+    # Cost-отчёт — украшение уведомления: его отсутствие не должно ломать
+    # ни путь успеха, ни путь провала.
+    print(f"[notify] cost_report import failed: {exc}", file=sys.stderr)
+    summarize = None
+    render_markdown = None
+
 
 def api(method: str, path: str, token: str, data: dict | None = None) -> dict | None:
     body = json.dumps(data).encode() if data is not None else None
@@ -210,6 +226,29 @@ def summarize_routes(items: list[dict[str, Any]]) -> str:
     return " → ".join(parts)
 
 
+def attach_cost_report(notify_body: str, artifact_dir: Path, work_run_url: str = "") -> str:
+    """Добавить к тексту уведомления cost-отчёт по usage*.json (P2.3).
+
+    Markdown строит scripts/cost_report.py: только агрегаты calls/tokens/cost,
+    без секретов и текста failure. Нет usage-файлов или любая ошибка
+    суммирования → исходный текст без изменений: отчёт не должен ронять notify.
+    """
+    try:
+        if summarize is None or render_markdown is None:
+            return notify_body
+        directory = Path(artifact_dir)
+        if not directory.is_dir() or not any(directory.glob("usage*.json")):
+            return notify_body
+        markdown = render_markdown(summarize(directory), work_run_url=work_run_url).strip()
+    except Exception as exc:  # noqa: BLE001
+        print(f"[notify] cost report skipped: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return notify_body
+    if not markdown:
+        return notify_body
+    body = notify_body.rstrip()
+    return f"{body}\n\n{markdown}" if body else markdown
+
+
 def render_state(state: dict[str, Any]) -> str:
     lines = ["## Harness: состояние итерации", ""]
     if state.get("iteration") is not None:
@@ -245,8 +284,15 @@ def render_state(state: dict[str, Any]) -> str:
     )
 
 
-def update_state(token: str, repo: str, issue: int, updates: dict[str, Any]) -> None:
-    """Обновить состояние/план в том же комментарии (PATCH), не создавая новый."""
+def update_state(
+    token: str, repo: str, issue: int, updates: dict[str, Any], extra_body: str = ""
+) -> None:
+    """Обновить состояние/план в том же комментарии (PATCH), не создавая новый.
+
+    extra_body — дополнительный markdown в конец комментария (cost-отчёт);
+    он не попадает в state JSON, а парсинг маркера не ломает (load_marked
+    берёт первый ```json-блок после маркера).
+    """
     try:
         comments = fetch_comments(token, repo, issue)
         state, comment_id = load_marked(comments, STATE_MARKER)
@@ -255,6 +301,8 @@ def update_state(token: str, repo: str, issue: int, updates: dict[str, Any]) -> 
         state.setdefault("finished", False)
         state.setdefault("plan", [])
         body = render_state(state)
+        if extra_body.strip():
+            body = body.rstrip() + "\n\n" + extra_body.strip()
         if comment_id is not None:
             api("PATCH", f"/repos/{repo}/issues/comments/{comment_id}", token, {"body": body})
         else:
@@ -465,6 +513,9 @@ def _main() -> int:
             "route_diagnostics": diagnostics,
             "subagents": {**subagents, "calls": sub_calls},
         },
+        # P2.3: cost-отчёт по usage*.json — в тот же state-комментарий issue,
+        # чтобы стоимость прогона была видна без скачивания артефакта.
+        extra_body=attach_cost_report("", artifact_dir, work_run_url=agent_url),
     )
     update_progress(
         token,
