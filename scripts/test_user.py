@@ -518,8 +518,42 @@ class GitHub:
         data = self._request("GET", f"/repos/{repo}/issues/{number}/comments")
         return list(data or [])
 
+    def get_file(self, repo: str, path: str, ref: str = "main") -> str | None:
+        """Файл из репозитория (contents API); нет файла → None."""
+        try:
+            data = self._request("GET", f"/repos/{repo}/contents/{path}?ref={ref}")
+        except urllib.error.HTTPError as exc:
+            if exc.code == 404:
+                return None
+            raise
+        content = (data or {}).get("content") or ""
+        return base64.b64decode(content).decode("utf-8", "replace") if content else None
+
     def comment(self, repo: str, number: int, body: str) -> dict[str, Any]:
         return self._request("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
+
+
+def requirements_source(
+    gh: GitHub,
+    *,
+    issue_repo: str,
+    issue: int,
+    spec_repo: str = "",
+    spec_ref: str = "main",
+) -> tuple[str, str]:
+    """Источник требований: SPEC.md проекта, иначе изначальное ишью.
+
+    Жизненный цикл (A2): пока ишью открыто — ревью от ишью; после вердикта done
+    требования живут в SPEC.md target-репо, и надзор идёт от спецификации.
+    Возвращает (текст требований, описание источника).
+    """
+    if spec_repo:
+        spec = gh.get_file(spec_repo, "SPEC.md", spec_ref)
+        if spec:
+            return spec, f"SPEC.md из {spec_repo}@{spec_ref} (надзор после done)"
+    issue_data = gh.get_issue(issue_repo, issue)
+    text = f"# {issue_data.get('title')}\n\n{issue_data.get('body') or ''}"
+    return text, f"issue {issue_repo}#{issue}"
 
     def create_issue(
         self, repo: str, title: str, body: str, labels: list[str] | None = None
@@ -551,8 +585,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     core = GitHub(os.environ.get("GH_TOKEN", "").strip())
-    issue = core.get_issue(args.issue_repo, args.issue)
-    issue_text = f"# {issue.get('title')}\n\n{issue.get('body') or ''}"
+    # Жизненный цикл: SPEC.md (если уже есть) → надзор от спецификации;
+    # иначе — от изначального ишью.
+    issue_text, requirements_from = requirements_source(
+        core, issue_repo=args.issue_repo, issue=args.issue, spec_repo=args.spec_repo,
+        spec_ref=args.spec_branch,
+    )
+    print(f"[test-user] requirements source: {requirements_from}", file=sys.stderr)
     # Что пайплайн уже подтвердил (verify/verify-live, merge): без этого вердикт
     # требует показать то, что уже сделано и отчитано в комментариях бота.
     evidence = collect_evidence(core, args.issue_repo, args.issue)

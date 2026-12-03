@@ -266,6 +266,46 @@ class ModelChainTest(unittest.TestCase):
         self.assertGreaterEqual(tu.REVIEW_MAX_TOKENS, 4096)
 
 
+class RequirementsSourceTest(unittest.TestCase):
+    def test_spec_md_takes_priority_when_present(self) -> None:
+        class GH:
+            def get_file(self, repo, path, ref="main"):
+                assert repo == "o/sandbox" and path == "SPEC.md"
+                return "# SPEC: требования проекта\n- base path"
+            def get_issue(self, repo, number):
+                raise AssertionError("issue must not be read when SPEC exists")
+
+        text, source = tu.requirements_source(
+            GH(), issue_repo="o/core", issue=13, spec_repo="o/sandbox"
+        )
+        self.assertIn("SPEC: требования проекта", text)
+        self.assertIn("надзор после done", source)
+
+    def test_falls_back_to_issue_when_spec_missing(self) -> None:
+        class GH:
+            def get_file(self, repo, path, ref="main"):
+                return None
+            def get_issue(self, repo, number):
+                return {"title": "[sandbox] fix", "body": "требования"}
+
+        text, source = tu.requirements_source(
+            GH(), issue_repo="o/core", issue=13, spec_repo="o/sandbox"
+        )
+        self.assertIn("[sandbox] fix", text)
+        self.assertIn("o/core#13", source)
+
+    def test_no_spec_repo_means_issue(self) -> None:
+        class GH:
+            def get_file(self, repo, path, ref="main"):
+                raise AssertionError("must not be called")
+            def get_issue(self, repo, number):
+                return {"title": "t", "body": "b"}
+
+        text, source = tu.requirements_source(GH(), issue_repo="o/core", issue=5)
+        self.assertEqual(text, "# t\n\nb")
+        self.assertIn("#5", source)
+
+
 class ImageTest(unittest.TestCase):
     def test_image_data_url_roundtrip(self) -> None:
         import base64
