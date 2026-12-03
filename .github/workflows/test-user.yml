@@ -50,6 +50,15 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Resolve repo names
+        id: names
+        env:
+          ISSUE_REPO: ${{ github.event.inputs.issue_repo }}
+          SPEC_REPO: ${{ github.event.inputs.spec_repo }}
+        run: |
+          echo "issue_name=${ISSUE_REPO##*/}" >> "$GITHUB_OUTPUT"
+          echo "spec_name=${SPEC_REPO##*/}" >> "$GITHUB_OUTPUT"
+
       - name: Issue token (комментарий/задачи в core)
         id: issue-token
         uses: actions/create-github-app-token@v2
@@ -57,7 +66,7 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.inputs.issue_repo }}
+          repositories: ${{ steps.names.outputs.issue_name }}
           permission-issues: write
 
       - name: Target token (SPEC PR при done)
@@ -68,7 +77,7 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ github.event.inputs.spec_repo }}
+          repositories: ${{ steps.names.outputs.spec_name }}
           permission-contents: write
           permission-pull-requests: write
 
