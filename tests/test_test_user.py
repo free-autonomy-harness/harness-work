@@ -4,6 +4,7 @@ import json
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
@@ -152,6 +153,101 @@ class SpecTest(unittest.TestCase):
         # ветка создана от base main
         self.assertEqual(calls[0][2], None)
         self.assertEqual(calls[1][2]["sha"], "a" * 40)
+
+
+class FallbackChainTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.calls: list[str] = []
+
+    def fake_call(self, content_by_model: dict[str, str | Exception]):
+        def _call(api_key, *, prompt, issue_text, screenshots, model, timeout=180):
+            self.calls.append(model)
+            value = content_by_model[model]
+            if isinstance(value, Exception):
+                raise value
+            return value
+        return _call
+
+    def test_empty_content_falls_to_next_model(self) -> None:
+        content = {"vl": "", "text": '{"verdict": "done", "tasks": []}'}
+        with mock.patch.object(tu, "nvidia_vision_call", side_effect=self.fake_call(content)):
+            raw, used, errors = tu.review_with_fallback(
+                "key", prompt="p", issue_text="i", screenshots=[], html=b"<html></html>",
+                models=["vl", "text"], is_valid=tu.verdict_is_parseable,
+            )
+        self.assertEqual(used, "text")
+        self.assertEqual(errors, ["vl: empty content"])
+        self.assertEqual(self.calls, ["vl", "text"])
+
+    def test_unparseable_verdict_falls_to_next_model(self) -> None:
+        content = {"a": "Мне всё понравилось", "b": '{"verdict": "continue"}'}
+        with mock.patch.object(tu, "nvidia_vision_call", side_effect=self.fake_call(content)):
+            raw, used, errors = tu.review_with_fallback(
+                "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                models=["a", "b"], is_valid=tu.verdict_is_parseable,
+            )
+        self.assertEqual(used, "b")
+        self.assertTrue(any("unparseable" in e for e in errors))
+
+    def test_all_models_failed_raises_with_errors(self) -> None:
+        content = {"a": "", "b": mock.sentinel.call}  # b кидает сетевую ошибку
+        def fake(cmd, **kwargs):
+            pass
+        with mock.patch.object(
+            tu, "nvidia_vision_call",
+            side_effect=[
+                "",  # a: пустой content
+                __import__("urllib").error.URLError("boom"),  # b: сетевая ошибка
+            ],
+        ):
+            with self.assertRaisesRegex(RuntimeError, "all review models failed"):
+                tu.review_with_fallback(
+                    "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                    models=["a", "b"],
+                )
+
+    def test_vision_model_gets_images_text_model_gets_digest(self) -> None:
+        seen: dict[str, list] = {}
+
+        def _call(api_key, *, prompt, issue_text, screenshots, model, timeout=180):
+            seen[model] = list(screenshots)
+            # VL возвращает прозу (невалидный вердикт) -> цепочка идёт дальше.
+            return "мне всё понравилось" if "vl" in model else '{"verdict": "done"}'
+
+        with mock.patch.object(tu, "nvidia_vision_call", side_effect=_call):
+            raw, used, errors = tu.review_with_fallback(
+                "key", prompt="p", issue_text="i",
+                screenshots=[Path("x.png")], html=b"",
+                models=["nvidia/nemotron-3.5-super-vl-120b-a12b", "nvidia/moonshotai/kimi-k3.1-pro"],
+                is_valid=tu.verdict_is_parseable,
+            )
+        self.assertEqual(used, "nvidia/moonshotai/kimi-k3.1-pro")
+        self.assertEqual(list(seen), [
+            "nvidia/nemotron-3.5-super-vl-120b-a12b",
+            "nvidia/moonshotai/kimi-k3.1-pro",
+        ])
+        self.assertEqual(seen, {
+            "nvidia/nemotron-3.5-super-vl-120b-a12b": [Path("x.png")],
+            "nvidia/moonshotai/kimi-k3.1-pro": [Path("x.png")],
+        })
+        self.assertTrue(any("unparseable" in e for e in errors))
+
+
+class HtmlDigestTest(unittest.TestCase):
+    def test_digest_extracts_title_headings_and_text(self) -> None:
+        html = (b"<html><head><title>AI Chat</title></head><body>"
+                b"<h1>Welcome</h1><button>Retry</button>"
+                b"<script>var secret='nope';</script><p>Hello world</p></body></html>")
+        digest = tu.html_digest(html)
+        self.assertIn("page title: AI Chat", digest)
+        self.assertIn("h1: Welcome", digest)
+        self.assertIn("button: Retry", digest)
+        self.assertIn("Hello world", digest)
+        self.assertNotIn("nope", digest)
+
+    def test_digest_is_bounded(self) -> None:
+        digest = tu.html_digest(b"<p>" + b"x" * 200000 + b"</p>")
+        self.assertLessEqual(len(digest), 5000)
 
 
 class ImageTest(unittest.TestCase):

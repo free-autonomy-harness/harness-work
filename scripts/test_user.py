@@ -106,9 +106,28 @@ def image_data_url(path: Path) -> str | None:
         data = path.read_bytes()
     except OSError:
         return None
-    if not data or len(data) > 3_500_000:
+    if not data or len(data) > MAX_IMAGE_BYTES:
         return None
     return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+
+
+def html_digest(html: bytes, limit: int = 4000) -> str:
+    """Компактная выжимка страницы для текстовых моделей (без картинок)."""
+    text = html.decode("utf-8", "replace")
+    title = re.search(r"<title[^>]*>(.*?)</title>", text, re.S | re.I)
+    parts = [f"page title: {title.group(1).strip()[:200]}" if title else "page title: —"]
+    for tag in ("h1", "h2", "h3", "button", "a", "label"):
+        found = re.findall(rf"<{tag}[^>]*>(.*?)</{tag}>", text, re.S | re.I)
+        items = [re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", f)).strip() for f in found]
+        items = [i for i in items if i][:15]
+        if items:
+            parts.append(f"{tag}: " + "; ".join(items))
+    body = re.sub(r"<script.*?</script>", " ", text, flags=re.S | re.I)
+    body = re.sub(r"<style.*?</style>", " ", body, flags=re.S | re.I)
+    body = re.sub(r"<[^>]+>", " ", body)
+    body = re.sub(r"\s+", " ", body).strip()
+    parts.append("visible text: " + body[:limit])
+    return "\n".join(parts)[: limit + 500]
 
 
 def nvidia_vision_call(
@@ -120,16 +139,25 @@ def nvidia_vision_call(
     model: str = DEFAULT_MODEL,
     timeout: int = 180,
 ) -> str:
-    """Один vision-вызов: рубрика + ишью + скриншоты."""
+    """Один вызов: рубрика + ишью + скриншоты (если модель видит) или дайджест HTML."""
     content: list[dict[str, Any]] = [
         {"type": "text", "text": f"{prompt}\n\n## Изначальное ишью (requirements)\n{issue_text[:12000]}"}
     ]
     attached = 0
-    for shot in screenshots:
-        data_url = image_data_url(shot)
-        if data_url:
-            content.append({"type": "image_url", "image_url": {"url": data_url}})
-            attached += 1
+    if ".vl" in model.lower() or "vl-" in model.lower():
+        for shot in screenshots:
+            data_url = image_data_url(shot)
+            if data_url:
+                content.append({"type": "image_url", "image_url": {"url": data_url}})
+                attached += 1
+        if not attached:
+            content[0]["text"] += "\n\n(скриншоты не приложены: слишком тяжёлые)"
+    else:
+        content[0]["text"] += (
+            "\n\n## Скриншоты недоступны для этой текстовой модели\n"
+            "Оценивай по выжимке HTML живой страницы ниже (title/заголовки/"
+            "кнопки/ссылки/видимый текст):\n"
+        )
     payload = {
         "model": model,
         "messages": [{"role": "user", "content": content}],
@@ -151,8 +179,77 @@ def nvidia_vision_call(
         data = json.loads(resp.read())
     choices = data.get("choices") or [{}]
     message = choices[0].get("message") or {}
-    print(f"[test-user] model={model} screenshots_attached={attached}", file=sys.stderr)
+    finish = str((choices[0].get("finish_reason") or "")).strip()
+    print(
+        f"[test-user] model={model} screenshots_attached={attached} "
+        f"finish_reason={finish!r} content_len={len(str(message.get('content') or ''))}",
+        file=sys.stderr,
+    )
     return str(message.get("content") or "")
+
+
+DEFAULT_MODEL_CHAIN = (
+    "nvidia/nemotron-3.5-super-vl-120b-a12b,"      # vision: скриншоты
+    "nvidia/moonshotai/kimi-k3.1-pro,"             # текст: дайджест HTML
+    "nvidia/minimaxai/minimax-m3.1-flash,"
+    "nvidia/mistralai/mistral-large-4-1t-a52b,"
+)
+
+
+def review_with_fallback(
+    api_key: str,
+    *,
+    prompt: str,
+    issue_text: str,
+    screenshots: list[Path],
+    html: bytes,
+    models: list[str],
+    is_valid: Any = None,
+) -> tuple[str, str, list[str]]:
+    """Цепочка моделей: VL с картинками, текстовые с дайджестом HTML.
+
+    Возвращает (content, model_used, errors). Пустой content, ошибка API или
+    невалидный вердикт (is_valid) — переход к следующей модели; все попытки
+    логируются.
+    """
+    digest = html_digest(html) if html else ""
+    errors: list[str] = []
+    for model in models:
+        model = model.strip()
+        if not model:
+            continue
+        try:
+            content = nvidia_vision_call(
+                api_key,
+                prompt=prompt,
+                issue_text=issue_text,
+                screenshots=screenshots,
+                model=model,
+            )
+        except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
+            errors.append(f"{model}: {type(exc).__name__}: {str(exc)[:200]}")
+            print(f"[test-user] fallback: {errors[-1]}", file=sys.stderr)
+            continue
+        if not content.strip():
+            errors.append(f"{model}: empty content")
+            print(f"[test-user] fallback: {errors[-1]}", file=sys.stderr)
+            continue
+        if is_valid is not None and not is_valid(content):
+            errors.append(f"{model}: unparseable verdict: {content[:150]!r}")
+            print(f"[test-user] fallback: {errors[-1]}", file=sys.stderr)
+            continue
+        return content, model, errors
+    raise RuntimeError(
+        "all review models failed: " + " | ".join(errors or ["no models configured"])
+    )
+
+
+def verdict_is_parseable(text: str) -> bool:
+    try:
+        parse_verdict(text)
+        return True
+    except (ValueError, json.JSONDecodeError):
+        return False
 
 
 def parse_verdict(raw: str) -> dict[str, Any]:
@@ -387,13 +484,25 @@ def main(argv: list[str] | None = None) -> int:
         file=sys.stderr,
     )
 
-    raw = nvidia_vision_call(
-        api_key,
-        prompt=RUBRIC,
-        issue_text=issue_text,
-        screenshots=shots,
-        model=args.model,
-    )
+    models_env = os.environ.get("HARNESS_TEST_USER_MODELS") or DEFAULT_MODEL_CHAIN
+    models = models_env.split(",")
+    attempt_errors: list[str] = []
+    try:
+        raw, model_used, attempt_errors = review_with_fallback(
+            api_key,
+            prompt=RUBRIC,
+            issue_text=issue_text,
+            screenshots=shots,
+            html=page,
+            models=models,
+            is_valid=verdict_is_parseable,
+        )
+    except RuntimeError as exc:
+        (args.out_dir / "review-errors.txt").write_text(
+            "\n".join(attempt_errors) or str(exc), encoding="utf-8"
+        )
+        raise
+    print(f"[test-user] review model used: {model_used}", file=sys.stderr)
     (args.out_dir / "verdict-raw.txt").write_text(raw, encoding="utf-8")
     verdict = parse_verdict(raw)
     (args.out_dir / "verdict.json").write_text(
