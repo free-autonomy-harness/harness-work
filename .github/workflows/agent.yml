@@ -38,7 +38,9 @@ permissions:
   actions: read
 
 concurrency:
-  group: work-agent-${{ inputs.target }}
+  # P2.2: per-issue, а не per-target — задачи разных issue одного target
+  # стартуют одновременно; две итерации одной issue — никогда.
+  group: work-agent-${{ inputs.target }}-${{ inputs.issue }}
   cancel-in-progress: false
 
 jobs:
