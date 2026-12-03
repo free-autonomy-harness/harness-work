@@ -1,7 +1,11 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
+import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -456,6 +460,165 @@ class EvidenceTest(unittest.TestCase):
                 models=["m"], evidence="доказательство",
             )
         self.assertEqual(seen["m"], "доказательство")
+
+
+class FakeGH:
+    """Замена tu.GitHub внутри main(): журнал вызовов + настраиваемые ответы."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple] = []
+        self.create_issue_responses: list[dict] = [{"number": 101, "id": 5001}]
+        self.add_sub_issue_results: list = [{"id": 1}]
+
+    def get_file(self, repo: str, path: str, ref: str = "main") -> str | None:
+        return None
+
+    def get_issue(self, repo: str, number: int) -> dict:
+        return {"title": "t", "body": "b"}
+
+    def get_comments(self, repo: str, number: int) -> list[dict]:
+        return []
+
+    def comment(self, repo: str, number: int, body: str) -> dict:
+        self.calls.append(("comment", repo, number))
+        return {}
+
+    def create_issue(self, repo: str, title: str, body: str = "",
+                     labels: list[str] | None = None) -> dict:
+        self.calls.append(("create_issue", repo, title, tuple(labels or ())))
+        if self.create_issue_responses:
+            response = self.create_issue_responses.pop(0)
+        else:
+            response = {"number": 101, "id": 5001}
+        return dict(response)
+
+    def add_sub_issue(self, repo: str, parent_number: int, child_issue_id: int):
+        self.calls.append(("add_sub_issue", repo, parent_number, child_issue_id))
+        result = (self.add_sub_issue_results.pop(0)
+                  if self.add_sub_issue_results else {"id": 1})
+        if isinstance(result, Exception):
+            raise result
+        return result
+
+
+class SubIssueLinkTest(unittest.TestCase):
+    """A4: созданные задачи тестирующего юзера становятся саб-ишью родителя."""
+
+    VERDICT_RAW = json.dumps({
+        "verdict": "new_tasks",
+        "aligned_with_issue": True,
+        "good": ["открывается"],
+        "broken": [],
+        "missing": [],
+        "tasks": [{"title": "Добавить rate limit", "details": "429 на флуд",
+                   "priority": "high", "from_issue": True}],
+    })
+
+    def _run_main(self, gh: FakeGH, verdict_raw: str | None = None) -> tuple[int, dict]:
+        """main() с подменённым GitHub/скриншотами/ревью; stdout → JSON-сводка."""
+        raw = self.VERDICT_RAW if verdict_raw is None else verdict_raw
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tu, "GitHub", lambda token: gh))
+            stack.enter_context(mock.patch.object(tu, "collect_screenshots",
+                                                  return_value=[]))
+            stack.enter_context(mock.patch.object(
+                tu, "fetch_url", return_value=(200, b"<html></html>")))
+            stack.enter_context(mock.patch.object(
+                tu, "review_with_fallback", return_value=(raw, "model", [])))
+            stack.enter_context(mock.patch.object(tu, "MAX_TASKS_PER_RUN", 1))
+            stack.enter_context(mock.patch.dict(
+                os.environ, {"NVIDIA_API_KEY": "k", "GH_TOKEN": "t"}))
+            out = io.StringIO()
+            stack.enter_context(contextlib.redirect_stdout(out))
+            rc = tu.main([
+                "--live-url", "https://x.test/",
+                "--issue-repo", "o/core",
+                "--issue", "13",
+                "--out-dir", str(Path(tmp)),
+            ])
+        return rc, json.loads(out.getvalue())
+
+    def test_main_links_created_task_to_parent(self) -> None:
+        gh = FakeGH()
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        link_calls = [c for c in gh.calls if c[0] == "add_sub_issue"]
+        self.assertEqual(link_calls, [("add_sub_issue", "o/core", 13, 5001)])
+        # линкуется внутренний числовой id issue, а не его номер (101)
+        self.assertIsInstance(link_calls[0][3], int)
+        self.assertEqual(summary["queued"][0]["sub_issue_linked"], True)
+
+    def test_main_survives_api_refusal_marks_unlinked(self) -> None:
+        gh = FakeGH()
+        gh.add_sub_issue_results = [None]  # API отказал
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        self.assertEqual(summary["queued"][0]["number"], 101)
+        self.assertEqual(summary["queued"][0]["sub_issue_linked"], False)
+
+    def test_main_without_child_id_skips_linking(self) -> None:
+        gh = FakeGH()
+        gh.create_issue_responses = [{"number": 101}]  # без поля id
+        rc, summary = self._run_main(gh)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("add_sub_issue", [c[0] for c in gh.calls])
+        self.assertEqual(summary["queued"][0]["sub_issue_linked"], False)
+
+
+class AddSubIssueApiTest(unittest.TestCase):
+    """Реальный GitHub.add_sub_issue: путь, payload, глотание ошибок API."""
+
+    class _FakeResp:
+        def __enter__(self) -> "AddSubIssueApiTest._FakeResp":
+            return self
+
+        def __exit__(self, *exc: object) -> bool:
+            return False
+
+        def read(self) -> bytes:
+            return b"{}"
+
+    def test_posts_to_sub_issues_endpoint_with_payload(self) -> None:
+        captured: list[tuple[str, str, bytes | None]] = []
+
+        def fake_urlopen(req, timeout=60):
+            captured.append((req.get_method(), req.full_url, req.data))
+            return self._FakeResp()
+
+        gh = tu.GitHub("t")
+        with mock.patch.object(tu.urllib.request, "urlopen", fake_urlopen):
+            gh.add_sub_issue("o/core", 13, 5001)
+        method, url, data = captured[0]
+        self.assertEqual(method, "POST")
+        self.assertTrue(url.endswith("/repos/o/core/issues/13/sub_issues"), url)
+        self.assertEqual(json.loads(data), {"sub_issue_id": 5001})
+
+    def test_http_errors_are_swallowed_with_stderr_log(self) -> None:
+        for code in (403, 404, 422):
+            with self.subTest(code=code):
+                def fake_urlopen(req, timeout=60, code=code):
+                    raise tu.urllib.error.HTTPError(
+                        req.full_url, code, "err", None, None)
+
+                gh = tu.GitHub("t")
+                with mock.patch.object(tu.urllib.request, "urlopen", fake_urlopen):
+                    err = io.StringIO()
+                    with contextlib.redirect_stderr(err):
+                        result = gh.add_sub_issue("o/core", 13, 5001)
+                self.assertIsNone(result)
+                self.assertIn("add_sub_issue", err.getvalue())
+
+    def test_unexpected_error_is_swallowed_too(self) -> None:
+        def fake_urlopen(req, timeout=60):
+            raise RuntimeError("connection reset")
+
+        gh = tu.GitHub("t")
+        with mock.patch.object(tu.urllib.request, "urlopen", fake_urlopen):
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                result = gh.add_sub_issue("o/core", 13, 5001)
+        self.assertIsNone(result)
+        self.assertIn("RuntimeError", err.getvalue())
 
 
 if __name__ == "__main__":

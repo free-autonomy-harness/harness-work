@@ -532,6 +532,36 @@ class GitHub:
     def comment(self, repo: str, number: int, body: str) -> dict[str, Any]:
         return self._request("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
 
+    def create_issue(
+        self, repo: str, title: str, body: str, labels: list[str] | None = None
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = {"title": title, "body": body}
+        if labels:
+            data["labels"] = labels
+        return self._request("POST", f"/repos/{repo}/issues", data)
+
+    def add_sub_issue(self, repo: str, parent_number: int, child_issue_id: int) -> Any:
+        """Привязать созданную задачу к родителю как саб-ишью (A4).
+
+        child_issue_id — внутренний числовой id issue (поле "id" из ответа
+        API), а не его номер. Линковка — опциональное обогащение: любая
+        ошибка (в т.ч. 404/403/422 от API) глотается с логом в stderr и
+        возвращает None, чтобы не ронять ревью из-за декоративной связи.
+        """
+        try:
+            return self._request(
+                "POST",
+                f"/repos/{repo}/issues/{parent_number}/sub_issues",
+                {"sub_issue_id": child_issue_id},
+            )
+        except Exception as exc:  # noqa: BLE001 — линковка не должна ронять ревью
+            print(
+                f"[test-user] add_sub_issue: {repo}#{parent_number} <- "
+                f"{child_issue_id}: {type(exc).__name__}: {str(exc)[:200]}",
+                file=sys.stderr,
+            )
+            return None
+
 
 def requirements_source(
     gh: GitHub,
@@ -554,14 +584,6 @@ def requirements_source(
     issue_data = gh.get_issue(issue_repo, issue)
     text = f"# {issue_data.get('title')}\n\n{issue_data.get('body') or ''}"
     return text, f"issue {issue_repo}#{issue}"
-
-    def create_issue(
-        self, repo: str, title: str, body: str, labels: list[str] | None = None
-    ) -> dict[str, Any]:
-        data: dict[str, Any] = {"title": title, "body": body}
-        if labels:
-            data["labels"] = labels
-        return self._request("POST", f"/repos/{repo}/issues", data)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -645,7 +667,20 @@ def main(argv: list[str] | None = None) -> int:
                 body=task_body(task, parent_issue=args.issue, parent_repo=parent_repo),
                 labels=["harness:backlog"],
             )
-            queued.append({"number": created.get("number"), "title": task["title"]})
+            # A4: задача становится саб-ишью родителя. Для линковки нужен
+            # внутренний id issue (не номер); нет id в ответе — пропускаем,
+            # отказ API add_sub_issue глотает сам (опциональное обогащение).
+            child_id = created.get("id")
+            linked = False
+            if child_id:
+                linked = core.add_sub_issue(
+                    parent_repo, args.issue, child_id
+                ) is not None
+            queued.append({
+                "number": created.get("number"),
+                "title": task["title"],
+                "sub_issue_linked": linked,
+            })
         # Вердикт done: ишью закрывается оператором/пайплайном, а требования
         # переносятся в SPEC.md target-репо — дальше надзор от спецификации.
         if verdict["verdict"] == "done" and args.spec_repo:
