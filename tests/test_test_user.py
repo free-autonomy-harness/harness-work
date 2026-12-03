@@ -160,7 +160,7 @@ class FallbackChainTest(unittest.TestCase):
         self.calls: list[str] = []
 
     def fake_call(self, content_by_model: dict[str, str | Exception]):
-        def _call(api_key, *, prompt, issue_text, screenshots, model, timeout=180):
+        def _call(api_key, *, prompt, issue_text, screenshots, model, evidence="", timeout=180):
             self.calls.append(model)
             value = content_by_model[model]
             if isinstance(value, Exception):
@@ -209,7 +209,7 @@ class FallbackChainTest(unittest.TestCase):
     def test_vision_model_gets_images_text_model_gets_digest(self) -> None:
         seen: dict[str, list] = {}
 
-        def _call(api_key, *, prompt, issue_text, screenshots, model, timeout=180):
+        def _call(api_key, *, prompt, issue_text, screenshots, model, evidence="", timeout=180):
             seen[model] = list(screenshots)
             # VL возвращает прозу (невалидный вердикт) -> цепочка идёт дальше.
             return "мне всё понравилось" if "vl" in model else '{"verdict": "done"}'
@@ -283,6 +283,139 @@ class ImageTest(unittest.TestCase):
             path = Path(tmp) / "big.png"
             path.write_bytes(b"x" * (tu.MAX_IMAGE_BYTES + 10))
             self.assertIsNone(tu.image_data_url(path))
+
+
+class EvidenceTest(unittest.TestCase):
+    """collect_evidence: доказательства из комментариев бота попадают в промпт."""
+
+    BOT = "free-autonomy-harness-bot[bot]"
+
+    def gh(self, comments: list[dict]) -> tuple[object, list[tuple[str, int]]]:
+        calls: list[tuple[str, int]] = []
+
+        class FakeGH:
+            def get_comments(self, repo: str, number: int) -> list[dict]:
+                calls.append((repo, number))
+                return comments
+
+        return FakeGH(), calls
+
+    def test_progress_and_done_comments_become_evidence(self) -> None:
+        comments = [
+            {"user": {"login": self.BOT}, "id": 1, "created_at": "2026-12-01T10:00:00Z",
+             "body": "<!-- harness-progress v1 -->\n### verify\n"
+                     "- typecheck: ok\n- build: ok\n- verify-live: ok"},
+            {"user": {"login": self.BOT}, "id": 2, "created_at": "2026-12-02T10:00:00Z",
+             "body": "## Harness: готово\n\nМаршрут: planner → coder → reviewer\n"
+                     "Файлы: app.py\nPR #42 смержен"},
+        ]
+        gh, calls = self.gh(comments)
+        evidence = tu.collect_evidence(gh, "o/core", 13)
+        self.assertEqual(calls, [("o/core", 13)])
+        self.assertTrue(evidence.startswith("## Доказательства из пайплайна"))
+        self.assertIn("typecheck: ok", evidence)
+        self.assertIn("verify-live: ok", evidence)
+        self.assertIn("PR #42 смержен", evidence)
+        # свежие первыми: итог прогона раньше отчёта о стадиях
+        self.assertLess(evidence.index("Harness: готово"), evidence.index("typecheck: ok"))
+        # машинный маркер не дублируется в выводе (секция его заменяет)
+        self.assertNotIn("<!-- harness-progress v1 -->", evidence)
+
+    def test_other_users_and_unmarked_bot_comments_ignored(self) -> None:
+        comments = [
+            {"user": {"login": "alice"}, "id": 3, "created_at": "2026-12-03T10:00:00Z",
+             "body": "<!-- harness-progress v1 -->\nподделка от чужого логина"},
+            {"user": {"login": self.BOT}, "id": 1, "created_at": "2026-12-01T10:00:00Z",
+             "body": "обычный комментарий бота без маркеров"},
+            {"user": {"login": self.BOT}, "id": 2, "created_at": "2026-12-02T10:00:00Z",
+             "body": "<!-- harness-progress v1 -->\n### external\n- deploy: ok"},
+        ]
+        evidence = tu.collect_evidence(self.gh(comments)[0], "o/core", 13)
+        self.assertIn("deploy: ok", evidence)
+        self.assertNotIn("подделка", evidence)
+        self.assertNotIn("обычный комментарий", evidence)
+
+    def test_no_matching_comments_returns_empty(self) -> None:
+        comments = [
+            {"user": {"login": self.BOT}, "id": 1, "body": "без маркеров"},
+            {"user": {"login": "bob"}, "id": 2, "body": "## Harness: готово"},
+        ]
+        self.assertEqual(tu.collect_evidence(self.gh(comments)[0], "o/core", 13), "")
+
+    def test_gh_failure_returns_empty(self) -> None:
+        class BrokenGH:
+            def get_comments(self, repo: str, number: int) -> list[dict]:
+                raise RuntimeError("api down")
+
+        self.assertEqual(tu.collect_evidence(BrokenGH(), "o/core", 13), "")
+
+    def test_evidence_capped_at_6000_chars(self) -> None:
+        comments = [
+            {"user": {"login": self.BOT}, "id": i, "created_at": f"2026-12-0{i}T00:00:00Z",
+             "body": "<!-- harness-progress v1 -->\n" + "x" * 4000}
+            for i in (1, 2, 3)
+        ]
+        evidence = tu.collect_evidence(self.gh(comments)[0], "o/core", 13)
+        self.assertLessEqual(len(evidence), tu.EVIDENCE_MAX_CHARS)
+        self.assertIn("Доказательства", evidence)
+
+    def _captured_prompt_text(self, *, evidence: str) -> str:
+        """Реальный nvidia_vision_call с перехватом HTTP: что ушло в text-части."""
+        captured: list[dict] = []
+
+        class FakeResp:
+            def __enter__(self) -> "FakeResp":
+                return self
+
+            def __exit__(self, *exc: object) -> bool:
+                return False
+
+            def read(self) -> bytes:
+                return json.dumps(
+                    {"choices": [{"message": {"content": '{"verdict": "done"}'},
+                                  "finish_reason": "stop"}]}
+                ).encode("utf-8")
+
+        def fake_urlopen(req, timeout=180):
+            captured.append(json.loads(req.data.decode("utf-8")))
+            return FakeResp()
+
+        with mock.patch.object(tu.urllib.request, "urlopen", fake_urlopen):
+            tu.nvidia_vision_call(
+                "key", prompt="РУБРИКА", issue_text="Текст ишью",
+                screenshots=[], evidence=evidence, model="plain-text-model",
+            )
+        return captured[0]["messages"][0]["content"][0]["text"]
+
+    def test_empty_evidence_omits_section_in_prompt(self) -> None:
+        text = self._captured_prompt_text(evidence="")
+        self.assertIn("## Изначальное ишью", text)
+        self.assertNotIn("Доказательства", text)
+
+    def test_evidence_added_after_issue_section(self) -> None:
+        text = self._captured_prompt_text(
+            evidence="## Доказательства из пайплайна\n### Прогресс\n- verify-live: ok"
+        )
+        self.assertIn("verify-live: ok", text)
+        self.assertLess(
+            text.index("## Изначальное ишью"),
+            text.index("Доказательства из пайплайна"),
+        )
+
+    def test_review_chain_passes_evidence_through(self) -> None:
+        seen: dict[str, str] = {}
+
+        def _call(api_key, *, prompt, issue_text, screenshots, evidence="", model=None,
+                  timeout=180):
+            seen[model] = evidence
+            return '{"verdict": "done"}'
+
+        with mock.patch.object(tu, "nvidia_vision_call", side_effect=_call):
+            tu.review_with_fallback(
+                "key", prompt="p", issue_text="i", screenshots=[], html=b"",
+                models=["m"], evidence="доказательство",
+            )
+        self.assertEqual(seen["m"], "доказательство")
 
 
 if __name__ == "__main__":

@@ -34,6 +34,12 @@ MAX_TASKS_PER_RUN = int(os.environ.get("HARNESS_TEST_USER_MAX_TASKS", "1"))
 MAX_PAGE_BYTES = 2_000_000
 MAX_IMAGE_BYTES = 3_500_000  # data URL скриншота в запросе: тяжёлое не прикрепляем
 VERDICTS = ("done", "continue", "new_tasks")
+# Доказательства из пайплайна: маркеры комментариев бота и кап на блок.
+PROGRESS_MARKER = "<!-- harness-progress v1 -->"
+HARNESS_DONE_MARKER = "## Harness: готово"
+EVIDENCE_HEADER = "## Доказательства из пайплайна"
+EVIDENCE_MAX_CHARS = 6000
+DEFAULT_BOT_LOGIN = "free-autonomy-harness-bot[bot]"
 
 RUBRIC = """Ты — придирчивый тестовый пользователь проекта. Оцени результат
 строго как пользователь: что работает, что сломано, чего не хватает.
@@ -130,19 +136,76 @@ def html_digest(html: bytes, limit: int = 4000) -> str:
     return "\n".join(parts)[: limit + 500]
 
 
+def collect_evidence(
+    gh: GitHub,
+    issue_repo: str,
+    issue: int,
+    bot_login: str = DEFAULT_BOT_LOGIN,
+) -> str:
+    """Доказательства из пайплайна: что уже проверено/смержено, по комментариям бота.
+
+    Тестирующий юзер видит только issue body и просит «показать typecheck/build/
+    verify-live», хотя пайплайн уже отчитался в комментариях ишью. Достаём тела
+    комментариев бота: маркер harness-progress (стадии verify/external/merge/
+    deploy) и финальное «Harness: готово» (маршрут, файлы, verify). Свежие
+    первыми, машинные маркеры в блок не выносятся — секция их заменяет.
+    Пустая строка = доказательств нет, секцию добавлять нечего.
+    """
+    try:
+        comments = gh.get_comments(issue_repo, issue)
+    except Exception as exc:  # noqa: BLE001 — доказательства опциональны для ревью
+        print(f"[test-user] evidence: get_comments failed: {exc}", file=sys.stderr)
+        return ""
+    chunks: list[str] = []
+    for comment in sorted(
+        comments or [],
+        key=lambda c: (str(c.get("created_at") or ""), int(c.get("id") or 0)),
+        reverse=True,
+    ):
+        login = str((comment.get("user") or {}).get("login") or "")
+        if login != bot_login:
+            continue
+        body = str(comment.get("body") or "").strip()
+        if not body:
+            continue
+        if PROGRESS_MARKER in body:
+            body = body.replace(PROGRESS_MARKER, "").strip()
+            label = "Прогресс пайплайна (verify/external/merge/deploy)"
+        elif HARNESS_DONE_MARKER in body:
+            label = "Итог прогона (маршрут, файлы, verify)"
+        else:
+            continue
+        chunks.append(f"### {label}\n{body}")
+    if not chunks:
+        return ""
+    lines = [EVIDENCE_HEADER]
+    used = len(EVIDENCE_HEADER)
+    for chunk in chunks:
+        room = EVIDENCE_MAX_CHARS - used - 2  # 2 символа — разделитель "\n\n"
+        if room < 80:
+            break
+        piece = chunk if len(chunk) <= room else chunk[: room - 1].rstrip() + "…"
+        lines.append(piece)
+        used += 2 + len(piece)
+    return "\n\n".join(lines)
+
+
 def nvidia_vision_call(
     api_key: str,
     *,
     prompt: str,
     issue_text: str,
     screenshots: list[Path],
+    evidence: str = "",
     model: str = DEFAULT_MODEL,
     timeout: int = 180,
 ) -> str:
-    """Один вызов: рубрика + ишью + скриншоты (если модель видит) или дайджест HTML."""
+    """Один вызов: рубрика + ишью + доказательства пайплайна + скриншоты/дайджест."""
     content: list[dict[str, Any]] = [
         {"type": "text", "text": f"{prompt}\n\n## Изначальное ишью (requirements)\n{issue_text[:12000]}"}
     ]
+    if evidence.strip():
+        content[0]["text"] += f"\n\n{evidence.strip()}"
     attached = 0
     if ".vl" in model.lower() or "vl-" in model.lower():
         for shot in screenshots:
@@ -214,6 +277,7 @@ def review_with_fallback(
     screenshots: list[Path],
     html: bytes,
     models: list[str],
+    evidence: str = "",
     is_valid: Any = None,
 ) -> tuple[str, str, list[str]]:
     """Цепочка моделей: VL с картинками, текстовые с дайджестом HTML.
@@ -234,6 +298,7 @@ def review_with_fallback(
                 prompt=prompt,
                 issue_text=issue_text,
                 screenshots=screenshots,
+                evidence=evidence,
                 model=model,
             )
         except (urllib.error.HTTPError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as exc:
@@ -449,6 +514,10 @@ class GitHub:
     def get_issue(self, repo: str, number: int) -> dict[str, Any]:
         return self._request("GET", f"/repos/{repo}/issues/{number}")
 
+    def get_comments(self, repo: str, number: int) -> list[dict[str, Any]]:
+        data = self._request("GET", f"/repos/{repo}/issues/{number}/comments")
+        return list(data or [])
+
     def comment(self, repo: str, number: int, body: str) -> dict[str, Any]:
         return self._request("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
 
@@ -484,6 +553,10 @@ def main(argv: list[str] | None = None) -> int:
     core = GitHub(os.environ.get("GH_TOKEN", "").strip())
     issue = core.get_issue(args.issue_repo, args.issue)
     issue_text = f"# {issue.get('title')}\n\n{issue.get('body') or ''}"
+    # Что пайплайн уже подтвердил (verify/verify-live, merge): без этого вердикт
+    # требует показать то, что уже сделано и отчитано в комментариях бота.
+    evidence = collect_evidence(core, args.issue_repo, args.issue)
+    print(f"[test-user] evidence: {len(evidence)} chars", file=sys.stderr)
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
     shots = collect_screenshots(args.out_dir, args.live_url)
@@ -505,6 +578,7 @@ def main(argv: list[str] | None = None) -> int:
             screenshots=shots,
             html=page,
             models=models,
+            evidence=evidence,
             is_valid=verdict_is_parseable,
         )
     except RuntimeError as exc:
