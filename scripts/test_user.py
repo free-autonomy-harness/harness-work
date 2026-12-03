@@ -1,0 +1,447 @@
+#!/usr/bin/env python3
+"""A2: тестирующий юзер — LLM-ревьюер проекта с точки зрения пользователя.
+
+Это НЕ детерминированный сканер: отдельный vision-вызов оценивает живой
+проект «глазами пользователя» (скриншоты страниц + поведение) и предлагает
+доработки строго в соответствие с изначальным ишью проекта.
+
+Вход: live URL, ишью проекта (requirements), опционально paths для скриншотов.
+Выход: структурированный вердикт (done | continue | new_tasks) + действия:
+комментарий в ишью и (в рамках дневного капа) задачи с лейблом harness:backlog.
+
+Доверенные границы: скрипт только читает live-страницы/ишью и пишет
+комментарии/ишью. Код он не пишет и в прогоны агента не вмешивается.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import os
+import re
+import sys
+import urllib.error
+import urllib.request
+from pathlib import Path
+from typing import Any
+
+NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
+DEFAULT_MODEL = os.environ.get(
+    "HARNESS_TEST_USER_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
+)
+# Кап автономии: сколько новых задач за один прогон уходит в очередь.
+MAX_TASKS_PER_RUN = int(os.environ.get("HARNESS_TEST_USER_MAX_TASKS", "1"))
+MAX_PAGE_BYTES = 2_000_000
+MAX_IMAGE_BYTES = 3_500_000  # data URL скриншота в запросе: тяжёлое не прикрепляем
+VERDICTS = ("done", "continue", "new_tasks")
+
+RUBRIC = """Ты — придирчивый тестовый пользователь проекта. Оцени результат
+строго как пользователь: что работает, что сломано, чего не хватает.
+Оценивай ТОЛЬКО в рамках изначального требования (issue) — не выдумывай
+новый продукт. Скриншоты страниц прилагаются (могут быть обрезаны по весу).
+Ответ — ТОЛЬКО JSON без markdown-обёрток:
+{
+  "verdict": "done" | "continue" | "new_tasks",
+  "aligned_with_issue": true|false,
+  "good": ["что работает хорошо"],
+  "broken": ["что сломано или раздражает, с шагом воспроизведения"],
+  "missing": ["чего не хватает относительно изначального ишью"],
+  "tasks": [
+    {"title": "коротко", "details": "что сделать и как проверить",
+     "priority": "high|medium|low", "from_issue": true}
+  ]
+}
+verdict: done = ишью полностью закрыто результатом; continue = у текущего
+ишью остались пробелы; new_tasks = основное сделано, но найдены доработки.
+"""
+
+
+def fetch_url(url: str, timeout: int = 45) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, headers={"User-Agent": "harness-test-user/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read(MAX_PAGE_BYTES)
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read(MAX_PAGE_BYTES)
+
+
+def collect_screenshots(out_dir: Path, live_url: str) -> list[Path]:
+    """Скриншоты живых страниц: desktop + mobile (Playwright, если доступен)."""
+    script = out_dir / "_shoot.py"
+    script.write_text(
+        f"""
+import sys
+from playwright.sync_api import sync_playwright
+url = {live_url!r}
+out = {str(out_dir)!r}
+with sync_playwright() as p:
+    browser = p.chromium.launch()
+    for name, viewport in (("desktop", {{"width": 1440, "height": 900}}),
+                           ("mobile", {{"width": 390, "height": 844}})):
+        page = browser.new_page(viewport=viewport)
+        try:
+            page.goto(url, timeout=30000, wait_until="networkidle")
+        except Exception as exc:
+            print(f"goto warning: {{exc}}", file=sys.stderr)
+        page.wait_for_timeout(1200)
+        page.screenshot(path=f"{{out}}/shot-{{name}}.png", full_page=True)
+        page.close()
+    browser.close()
+""",
+        encoding="utf-8",
+    )
+    import subprocess
+
+    proc = subprocess.run(
+        [sys.executable, str(script)], text=True, capture_output=True, timeout=240
+    )
+    if proc.returncode != 0:
+        print(proc.stderr[-2000:], file=sys.stderr)
+    return sorted(out_dir.glob("shot-*.png"))
+
+
+def image_data_url(path: Path) -> str | None:
+    """Скриншот → data URL; тяжёлые не убивают запрос (лимит на размер)."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if not data or len(data) > 3_500_000:
+        return None
+    return "data:image/png;base64," + base64.b64encode(data).decode("ascii")
+
+
+def nvidia_vision_call(
+    api_key: str,
+    *,
+    prompt: str,
+    issue_text: str,
+    screenshots: list[Path],
+    model: str = DEFAULT_MODEL,
+    timeout: int = 180,
+) -> str:
+    """Один vision-вызов: рубрика + ишью + скриншоты."""
+    content: list[dict[str, Any]] = [
+        {"type": "text", "text": f"{prompt}\n\n## Изначальное ишью (requirements)\n{issue_text[:12000]}"}
+    ]
+    attached = 0
+    for shot in screenshots:
+        data_url = image_data_url(shot)
+        if data_url:
+            content.append({"type": "image_url", "image_url": {"url": data_url}})
+            attached += 1
+    payload = {
+        "model": model,
+        "messages": [{"role": "user", "content": content}],
+        "temperature": 0.2,
+        "max_tokens": 2048,
+    }
+    req = urllib.request.Request(
+        NVIDIA_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+            "Accept": "application/json",
+            "User-Agent": "harness-test-user/1.0",
+        },
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read())
+    choices = data.get("choices") or [{}]
+    message = choices[0].get("message") or {}
+    print(f"[test-user] model={model} screenshots_attached={attached}", file=sys.stderr)
+    return str(message.get("content") or "")
+
+
+def parse_verdict(raw: str) -> dict[str, Any]:
+    """Достать JSON вердикта; мусорная обёртка не должна ронять разбор."""
+    text = str(raw or "").strip()
+    if text.startswith("```"):
+        parts = text.split("```")
+        for part in parts[1::2]:
+            part = part.removeprefix("json").strip()
+            if part.startswith("{"):
+                text = part
+                break
+    start, end = text.find("{"), text.rfind("}")
+    if start < 0 or end <= start:
+        raise ValueError(f"verdict has no JSON object: {raw[:200]}")
+    data = json.loads(text[start : end + 1])
+    if not isinstance(data, dict):
+        raise ValueError("verdict must be an object")
+    verdict = str(data.get("verdict") or "").strip().lower()
+    if verdict not in VERDICTS:
+        raise ValueError(f"unknown verdict: {verdict!r}")
+    data["verdict"] = verdict
+    data["tasks"] = [t for t in (data.get("tasks") or []) if isinstance(t, dict) and str(t.get("title") or "").strip()]
+    for key in ("good", "broken", "missing"):
+        data[key] = [str(x) for x in (data.get(key) or []) if str(x).strip()]
+    return data
+
+
+def render_comment(verdict: dict[str, Any], *, live_url: str, shots: list[Path]) -> str:
+    """Комментарий в ишью: вердикт глазами пользователя + находки."""
+    head = {
+        "done": "✅ Тестовый пользователь: результат соответствует изначальному ишью",
+        "continue": "⚠️ Тестовый пользователь: у изначального ишью остались пробелы",
+        "new_tasks": "🧪 Тестовый пользователь: основное сделано, найдены доработки",
+    }[verdict["verdict"]]
+    lines = [f"## {head}", ""]
+    aligned = verdict.get("aligned_with_issue")
+    if aligned is not None:
+        lines.append(
+            "- Соответствие изначальному ишью: **"
+            + ("да" if aligned else "нет — есть расхождения")
+            + "**"
+        )
+    lines.append(f"- Проверено на живом URL: {live_url}")
+    lines.append(f"- Скриншотов проанализировано: {len(shots)}")
+    for key, title in (("good", "Работает хорошо"), ("broken", "Сломано/раздражает"),
+                       ("missing", "Не хватает относительно ишью")):
+        items = verdict.get(key) or []
+        if items:
+            lines += [f"", f"### {title}"] + [f"- {item}" for item in items[:12]]
+    tasks = verdict.get("tasks") or []
+    if tasks:
+        lines += ["", "### Предложения задач"]
+        for task in tasks[:12]:
+            priority = str(task.get("priority") or "medium")
+            lines.append(
+                f"- **{task['title']}** ({priority}): {str(task.get('details') or '').strip()[:400]}"
+            )
+    lines += [
+        "",
+        "<!-- harness-test-user v1 -->",
+    ]
+    return "\n".join(lines)
+
+
+def task_body(task: dict[str, Any], *, parent_issue: int, parent_repo: str) -> str:
+    return (
+        f"Задача от тестирующего юзера (автономный ревью проекта).\n\n"
+        f"Родитель: {parent_repo}#{parent_issue}\n\n"
+        f"## Что сделать\n\n{str(task.get('details') or '').strip()[:2000]}\n\n"
+        f"## Done when\n\n- Проверяемый критерий из предложения: "
+        f"{str(task.get('details') or '').strip()[:400]}\n"
+        f"- Приоритет: {task.get('priority') or 'medium'}\n"
+        f"- Источник: скриншот-ревью живого проекта\n"
+    )
+
+
+def render_spec(issue: dict[str, Any], *, verdict: dict[str, Any] | None = None) -> str:
+    """Снимок требований изначального ишью → SPEC.md проекта.
+
+    После вердикта `done` ишью закрывается, но требования не умирают: тестирующий
+    юзер продолжает следить за живым проектом от этой спецификации.
+    """
+    good = "\n".join(f"- {x}" for x in (verdict or {}).get("good", []) if x)
+    lines = [
+        "# SPEC: требования проекта",
+        "",
+        "> Автоснимок изначального ишью на момент вердикта «done» тестирующего юзера.",
+        "> Источник надзора: тестирующий юзер сверяет живой проект с этим файлом;",
+        "> расхождение = новое ишью. Требования здесь не редактируются руками агента.",
+        "",
+        f"## Изначальное требование ({issue.get('title', '').strip()})",
+        "",
+        (issue.get("body") or "").strip()[:20000],
+    ]
+    if good:
+        lines += ["", "## Подтверждённо работает (на момент done)", "", good]
+    return "\n".join(lines).rstrip() + "\n"
+
+
+def create_spec_pr(
+    gh: GitHub,
+    *,
+    target_repo: str,
+    base_branch: str,
+    spec_content: str,
+    source_issue: int,
+    token: str,
+) -> dict[str, Any]:
+    """SPEC.md → ветка + commit (contents API) + PR в target-репо.
+
+    Доверенный шаг: спецификацию создаёт workflow тестирующего юзера, а не
+    агент; PR оператор может посмотреть, но это data-файл, не код.
+    """
+    import datetime
+
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    branch = f"harness/spec-{source_issue}-{stamp}"
+    base = gh._request("GET", f"/repos/{target_repo}/git/ref/heads/{base_branch}")  # noqa: SLF001
+    base_sha = str(base["object"]["sha"])
+    ref = gh._request(  # noqa: SLF001
+        "POST",
+        f"/repos/{target_repo}/git/refs",
+        {"ref": f"refs/heads/{branch}", "sha": base_sha},
+    )
+    spec_sha = gh._request(  # noqa: SLF001
+        "PUT",
+        f"/repos/{target_repo}/contents/SPEC.md",
+        {
+            "message": f"spec: snapshot requirements from issue #{source_issue}",
+            "content": base64.b64encode(spec_content.encode("utf-8")).decode("ascii"),
+            "branch": branch,
+        },
+    )["commit"]["sha"]
+    pr = gh._request(
+        "POST",
+        f"/repos/{target_repo}/pulls",
+        {
+            "title": f"spec: requirements snapshot (issue #{source_issue})",
+            "head": branch,
+            "base": base_branch,
+            "body": (
+                "Автоснимок требований проекта тестирующим юзером (этап A2).\n"
+                f"Источник: изначальное ишью #{source_issue}, вердикт «done».\n"
+                "Дальше надзор живого проекта идёт от этого SPEC.md."
+            ),
+        },
+    )
+    return {"branch": branch, "commit": spec_sha, "pr": pr.get("number")}
+
+
+def pick_queued_tasks(verdict: dict[str, Any]) -> list[dict[str, Any]]:
+    """Кап автономии: за прогон в очередь уходит максимум MAX_TASKS_PER_RUN."""
+    priority_order = {"high": 0, "medium": 1, "low": 2}
+    tasks = sorted(
+        verdict.get("tasks") or [],
+        key=lambda t: priority_order.get(str(t.get("priority") or "medium"), 1),
+    )
+    return tasks[: max(0, min(MAX_TASKS_PER_RUN, len(tasks)))]
+
+
+class GitHub:
+    """Минимальный клиент для записи вердикта в ишью (stdlib)."""
+
+    def __init__(self, token: str) -> None:
+        if not token:
+            raise ValueError("GitHub token required for issue writes")
+        self.token = token
+
+    def _request(self, method: str, path: str, data: dict[str, Any] | None = None) -> Any:
+        req = urllib.request.Request(
+            f"https://api.github.com{path}",
+            data=json.dumps(data).encode("utf-8") if data is not None else None,
+            headers={
+                "Accept": "application/vnd.github+json",
+                "Authorization": f"Bearer {self.token}",
+                "Content-Type": "application/json",
+                "User-Agent": "harness-test-user/1.0",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            method=method,
+        )
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            payload = resp.read()
+        return json.loads(payload) if payload else None
+
+    def get_issue(self, repo: str, number: int) -> dict[str, Any]:
+        return self._request("GET", f"/repos/{repo}/issues/{number}")
+
+    def comment(self, repo: str, number: int, body: str) -> dict[str, Any]:
+        return self._request("POST", f"/repos/{repo}/issues/{number}/comments", {"body": body})
+
+    def create_issue(
+        self, repo: str, title: str, body: str, labels: list[str] | None = None
+    ) -> dict[str, Any]:
+        data: dict[str, Any] = {"title": title, "body": body}
+        if labels:
+            data["labels"] = labels
+        return self._request("POST", f"/repos/{repo}/issues", data)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--live-url", required=True)
+    parser.add_argument("--issue-repo", required=True, help="owner/harness-core")
+    parser.add_argument("--issue", required=True, type=int)
+    parser.add_argument("--out-dir", required=True, type=Path)
+    parser.add_argument("--model", default=DEFAULT_MODEL)
+    parser.add_argument("--dry-run", action="store_true",
+                        help="не писать в GitHub: вердикт в файл и stdout")
+    parser.add_argument("--spec-repo", default="",
+                        help="target-репо: при вердикте done — SPEC.md PR туда")
+    parser.add_argument("--spec-branch", default="main",
+                        help="base-ветка для SPEC PR")
+    args = parser.parse_args(argv)
+
+    api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
+    if not api_key:
+        print("error: NVIDIA_API_KEY is required", file=sys.stderr)
+        return 1
+
+    core = GitHub(os.environ.get("GH_TOKEN", "").strip())
+    issue = core.get_issue(args.issue_repo, args.issue)
+    issue_text = f"# {issue.get('title')}\n\n{issue.get('body') or ''}"
+
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+    shots = collect_screenshots(args.out_dir, args.live_url)
+    status, page = fetch_url(args.live_url)
+    print(
+        f"[test-user] live {args.live_url} -> HTTP {status}, {len(page)} bytes, "
+        f"screenshots={len(shots)}",
+        file=sys.stderr,
+    )
+
+    raw = nvidia_vision_call(
+        api_key,
+        prompt=RUBRIC,
+        issue_text=issue_text,
+        screenshots=shots,
+        model=args.model,
+    )
+    (args.out_dir / "verdict-raw.txt").write_text(raw, encoding="utf-8")
+    verdict = parse_verdict(raw)
+    (args.out_dir / "verdict.json").write_text(
+        json.dumps(verdict, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
+
+    comment = render_comment(verdict, live_url=args.live_url, shots=shots)
+    queued: list[dict[str, Any]] = []
+    spec_result: dict[str, Any] | None = None
+    if not args.dry_run:
+        core.comment(args.issue_repo, args.issue, comment)
+        parent_repo = args.issue_repo
+        for task in pick_queued_tasks(verdict):
+            created = core.create_issue(
+                parent_repo,
+                f"[test-user] {task['title'][:120]}",
+                body=task_body(task, parent_issue=args.issue, parent_repo=parent_repo),
+                labels=["harness:backlog"],
+            )
+            queued.append({"number": created.get("number"), "title": task["title"]})
+        # Вердикт done: ишью закрывается оператором/пайплайном, а требования
+        # переносятся в SPEC.md target-репо — дальше надзор от спецификации.
+        if verdict["verdict"] == "done" and args.spec_repo:
+            target_token = os.environ.get("TARGET_TOKEN", "").strip()
+            if target_token:
+                target_gh = GitHub(target_token)
+                issue_full = core.get_issue(args.issue_repo, args.issue)
+                spec_result = create_spec_pr(
+                    target_gh,
+                    target_repo=args.spec_repo,
+                    base_branch=args.spec_branch,
+                    spec_content=render_spec(issue_full, verdict=verdict),
+                    source_issue=args.issue,
+                    token=target_token,
+                )
+            else:
+                print("warning: done verdict but TARGET_TOKEN missing, spec skipped",
+                      file=sys.stderr)
+    else:
+        queued = pick_queued_tasks(verdict)
+
+    print(json.dumps(
+        {"verdict": verdict["verdict"], "queued": queued, "spec": spec_result,
+         "comment_chars": len(comment), "screenshots": len(shots)},
+        ensure_ascii=False,
+    ))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
