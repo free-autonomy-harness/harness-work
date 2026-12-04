@@ -60,6 +60,12 @@ jobs:
           github-token: ${{ secrets.GITHUB_TOKEN }}
           path: artifact
 
+      - name: Resolve core repo name
+        id: core
+        env:
+          ISSUE_REPO: ${{ inputs.issue_repo }}
+        run: echo "name=${ISSUE_REPO##*/}" >> "$GITHUB_OUTPUT"
+
       - name: Core token (комментарий в issue)
         id: core-token
         uses: actions/create-github-app-token@v2
@@ -67,7 +73,10 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: ${{ inputs.issue_repo }}
+          # ВАЖНО: здесь нужно ИМЯ репо, а не owner/name — с owner/name шаг
+          # падает («Token is not set»). Живой баг, закрыт тестом
+          # work/tests/test_cost_report_workflow.py.
+          repositories: ${{ steps.core.outputs.name }}
           permission-issues: write
 
       - name: Attach cost report
