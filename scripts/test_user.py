@@ -467,12 +467,16 @@ def diary_note_exists(
 
 
 def task_body(task: dict[str, Any], *, parent_issue: int, parent_repo: str) -> str:
+    # Секция «Done when» — ровно один содержательный критерий: её пункты
+    # сопоставляются с выполненными проверками (coverage-отчёт P2.5), поэтому
+    # служебные строки («Приоритет», «Источник») живут в отдельной секции.
+    details = str(task.get('details') or '').strip()
     return (
-        f"Задача от тестирующего юзера (автономный ревью проекта).\n\n"
+        f"Задача от тестирующего юзера (автономное ревью проекта).\n\n"
         f"Родитель: {parent_repo}#{parent_issue}\n\n"
-        f"## Что сделать\n\n{str(task.get('details') or '').strip()[:2000]}\n\n"
-        f"## Done when\n\n- Проверяемый критерий из предложения: "
-        f"{str(task.get('details') or '').strip()[:400]}\n"
+        f"## Что сделать\n\n{details[:2000]}\n\n"
+        f"## Done when\n\n- [ ] {details[:400]}\n\n"
+        f"## Мета\n\n"
         f"- Приоритет: {task.get('priority') or 'medium'}\n"
         f"- Источник: скриншот-ревью живого проекта\n"
     )
