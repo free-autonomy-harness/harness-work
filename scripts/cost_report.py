@@ -96,6 +96,9 @@ def load_usage(path: Path) -> dict[str, Any]:
         "input_tokens": _safe_int(_pick(data, "input_tokens", "prompt_tokens")),
         "output_tokens": _safe_int(_pick(data, "output_tokens", "completion_tokens")),
         "estimated_cost_usd": _safe_float(_pick(data, "estimated_cost", "estimated_cost_usd")),
+        # Стоимость может быть неизвестна (нет прайса у провайдера): тогда
+        # показываем «неизвестно», а не правдоподобный ноль.
+        "cost_status": str(data.get("cost_status") or "").strip().lower(),
         "failure": redact(str(data.get("failure") or "")).strip()[:FAILURE_CHARS],
     }
 
@@ -132,6 +135,7 @@ def _empty_row(name: str) -> dict[str, Any]:
         "input_tokens": 0,
         "output_tokens": 0,
         "estimated_cost_usd": 0.0,
+        "cost_status": "unknown",
         "failure": "",
     }
 
@@ -190,8 +194,14 @@ def _cell(value: Any) -> str:
     return text[:CELL_CHARS]
 
 
-def _fmt_cost(value: Any) -> str:
-    """Стоимость без шума: 0 / 0.01 / 12.5 — до 4 знаков без хвостовых нулей."""
+def _fmt_cost(value: Any, status: str = "") -> str:
+    """Стоимость без шума: 0 / 0.01 / 12.5 — до 4 знаков без хвостовых нулей.
+
+    Если провайдер не дал прайс (`cost_status=unknown`), показываем
+    «неизвестно»: правдоподобный ноль стоимости хуже честного неизвестного.
+    """
+    if str(status or "").strip().lower() in {"unknown", "unavailable", "none"}:
+        return "неизвестно"
     cost = _safe_float(value)
     if cost == 0:
         return "0"
@@ -219,14 +229,21 @@ def render_markdown(summary: dict[str, Any], *, work_run_url: str = "") -> str:
             f"| {_safe_int(row.get('api_calls'))} "
             f"| {_safe_int(row.get('input_tokens'))} "
             f"| {_safe_int(row.get('output_tokens'))} "
-            f"| {_fmt_cost(row.get('estimated_cost_usd'))} |"
+            f"| {_fmt_cost(row.get('estimated_cost_usd'), str(row.get('cost_status') or ''))} |"
         )
+    # Итоговая стоимость: если хотя бы у одного маршрута цена неизвестна,
+    # итог тоже неизвестен (частичная сумма вводит в заблуждение).
+    unknown_total = any(
+        str(row.get("cost_status") or "").strip().lower()
+        in {"unknown", "unavailable", "none"}
+        for row in rows
+    )
     lines.append(
         f"| **Итого** "
         f"| **{_safe_int(totals.get('api_calls'))}** "
         f"| **{_safe_int(totals.get('input_tokens'))}** "
         f"| **{_safe_int(totals.get('output_tokens'))}** "
-        f"| **{_fmt_cost(totals.get('estimated_cost_usd'))}** |"
+        f"| **{_fmt_cost(totals.get('estimated_cost_usd'), 'unknown' if unknown_total else '')}** |"
     )
     if work_run_url:
         lines += ["", f"Прогон: {work_run_url}"]

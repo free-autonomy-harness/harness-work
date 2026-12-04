@@ -246,6 +246,47 @@ class RenderTest(unittest.TestCase):
             # текст failure вообще не публикуется
             self.assertNotIn("failure", lower)
 
+    def test_unknown_cost_status_is_not_reported_as_zero(self) -> None:
+        """Живой факт: у провайдера нет прайса -> cost_status=unknown.
+
+        Правдоподобный ноль стоимости хуже честного «неизвестно»: иначе
+        отчёт выглядит как «прогон стоил 0 $».
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "artifact"
+            artifact.mkdir()
+            write_json(artifact / "usage-alpha.json", {
+                "route": "alpha",
+                "model": "moonshotai/kimi-k3.1-pro",
+                "api_calls": 21,
+                "input_tokens": 488430,
+                "output_tokens": 8706,
+                "estimated_cost_usd": 0.0,
+                "cost_status": "unknown",
+            })
+
+            md = cost_report.render_markdown(cost_report.summarize(artifact))
+
+            self.assertIn("| alpha | 21 | 488430 | 8706 | неизвестно |", md)
+            self.assertIn("**неизвестно**", md)
+            self.assertNotIn("| 0 |", md)
+
+    def test_known_cost_is_rendered_normally(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            artifact = Path(tmp) / "artifact"
+            artifact.mkdir()
+            write_json(artifact / "usage-alpha.json", {
+                "route": "alpha",
+                "api_calls": 3,
+                "input_tokens": 100,
+                "output_tokens": 50,
+                "estimated_cost_usd": 0.25,
+                "cost_status": "known",
+            })
+            md = cost_report.render_markdown(cost_report.summarize(artifact))
+            self.assertIn("| alpha | 3 | 100 | 50 | 0.25 |", md)
+            self.assertNotIn("неизвестно", md)
+
     def test_work_run_url(self) -> None:
         """При work_run_url появляется ссылка «Прогон: {url}», без него — нет."""
         summary = {
