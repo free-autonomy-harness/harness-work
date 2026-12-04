@@ -1214,15 +1214,7 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verify-json", default="", help="JSON-список verify-проверок target")
     args = parser.parse_args(argv)
 
-    verify_checks: list[dict[str, Any]] = []
-    if args.verify_json:
-        try:
-            parsed = json.loads(args.verify_json)
-        except json.JSONDecodeError as exc:
-            raise ChainError(f"invalid --verify-json: {exc}") from exc
-        if not isinstance(parsed, list) or not all(isinstance(c, dict) for c in parsed):
-            raise ChainError("--verify-json must be a JSON list of objects")
-        verify_checks = [c for c in parsed if c.get("run")]
+    verify_checks = parse_verify_json(args.verify_json)
 
     chain = json.loads(Path(args.chain).read_text(encoding="utf-8"))
     validate_chain(chain)
@@ -1517,6 +1509,29 @@ def _main(argv: list[str] | None = None) -> int:
     (out_dir / "meta.json").write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     log("all routes failed")
     return 1
+
+
+def parse_verify_json(raw: str) -> list[dict[str, Any]]:
+    """Разобрать --verify-json: список проверок или payload core/dispatch.
+
+    Новый формат — объект ``{"checks": [...], "profiles": [...]}``: профили
+    в gate не выполняются, но отбрасывать их нельзя — fetch_issue уже
+    отрисовал их подсказки в prompt. Старый формат — голый список объектов.
+    """
+    if not raw.strip():
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError as exc:
+        raise ChainError(f"invalid --verify-json: {exc}") from exc
+    if isinstance(parsed, dict):
+        parsed = parsed.get("checks") or []
+    if not isinstance(parsed, list) or not all(isinstance(c, dict) for c in parsed):
+        raise ChainError(
+            "--verify-json must be a JSON list of objects "
+            'or {"checks": [...], "profiles": [...]}'
+        )
+    return [c for c in parsed if c.get("run")]
 
 
 def main(argv: list[str] | None = None) -> int:
