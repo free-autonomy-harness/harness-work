@@ -29,6 +29,11 @@ on:
         required: false
         type: string
         default: ""
+      merge_spec:
+        description: "Автоматически слить SPEC PR (доверенный manage / spec-merge)"
+        required: false
+        type: boolean
+        default: false
       dry_run:
         description: "Не писать в GitHub (вердикт только в артефакт)"
         required: false
@@ -86,6 +91,20 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
+      # Токен на manage-settings: только actions:write, чтобы диспатчить
+      # доверенный workflow `manage / spec-merge` (Admin App сливает SPEC PR).
+      # Права App здесь НЕ перечисляются шире, чем нужно для одного шага.
+      - name: Manage token (merge SPEC PR)
+        id: manage-token
+        if: github.event.inputs.spec_repo != '' && github.event.inputs.merge_spec == 'true'
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: manage-settings
+          permission-actions: write
+
       - name: Install dependencies
         run: |
           pip install playwright==1.49.1
@@ -96,6 +115,7 @@ jobs:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           GH_TOKEN: ${{ steps.issue-token.outputs.token }}
           TARGET_TOKEN: ${{ steps.target-token.outputs.token }}
+          MANAGE_TOKEN: ${{ steps.manage-token.outputs.token }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
         run: |
           ARGS=(--live-url "${{ github.event.inputs.live_url }}" \
@@ -107,6 +127,9 @@ jobs:
           fi
           if [ -n "${{ github.event.inputs.target_alias }}" ]; then
             ARGS+=(--target-alias "${{ github.event.inputs.target_alias }}")
+          fi
+          if [ "${{ github.event.inputs.merge_spec }}" = "true" ]; then
+            ARGS+=(--merge-spec)
           fi
           if [ "$DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)

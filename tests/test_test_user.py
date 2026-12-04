@@ -786,5 +786,59 @@ class AddSubIssueApiTest(unittest.TestCase):
         self.assertIn("RuntimeError", err.getvalue())
 
 
+class SpecMergeTest(unittest.TestCase):
+    """Авто-merge SPEC PR: доверенный шаг, без ручного merge человеком."""
+
+    def test_dispatch_spec_merge_calls_workflow_dispatch(self) -> None:
+        calls: list[tuple[str, str, dict | None]] = []
+
+        class GH:
+            def _request(self, method, path, data=None):
+                calls.append((method, path, data))
+                return {}
+
+        result = tu.dispatch_spec_merge(
+            GH(),  # type: ignore[arg-type]
+            manage_repo="o/manage",
+            target_repo="o/sandbox",
+            pr_number=42,
+        )
+        self.assertTrue(result["dispatched"])
+        method, path, data = calls[0]
+        self.assertEqual(method, "POST")
+        self.assertEqual(
+            path,
+            "/repos/o/manage/actions/workflows/spec-merge.yml/dispatches",
+        )
+        self.assertEqual(data["inputs"], {"repo": "o/sandbox", "pr": "42"})
+
+    def test_wait_pr_merged_returns_merged_state(self) -> None:
+        class GH:
+            def _request(self, method, path, data=None):
+                return {"state": "closed", "merged": True}
+
+        state = tu.wait_pr_merged(GH(), "o/sandbox", 42, timeout_s=1, interval_s=0)
+        self.assertTrue(state["merged"])
+
+    def test_wait_pr_merged_times_out_without_merge(self) -> None:
+        class GH:
+            def _request(self, method, path, data=None):
+                return {"state": "open", "merged": False}
+
+        state = tu.wait_pr_merged(GH(), "o/sandbox", 42, timeout_s=0, interval_s=0)
+        self.assertFalse(state["merged"])
+        self.assertTrue(state.get("timeout"))
+
+    def test_render_note_reports_merged(self) -> None:
+        note = tu.render_spec_merge_note({"pr": 42, "merged": True})
+        self.assertIn("слит автоматически", note)
+        self.assertIn("#42", note)
+
+    def test_render_note_reports_error(self) -> None:
+        note = tu.render_spec_merge_note({"pr": 42, "merge_error": "403 forbidden"})
+        self.assertIn("403 forbidden", note)
+        self.assertIn("merge не выполнен", note)
+
+
 if __name__ == "__main__":
     unittest.main()

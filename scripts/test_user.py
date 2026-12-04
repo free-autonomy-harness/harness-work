@@ -20,6 +20,7 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -626,6 +627,95 @@ class GitHub:
             return None
 
 
+def dispatch_spec_merge(
+    gh: GitHub,
+    *,
+    manage_repo: str,
+    target_repo: str,
+    pr_number: int,
+) -> dict[str, Any]:
+    """Доверенный merge SPEC PR через Admin App (`manage / spec-merge`).
+
+    Admin App — единственный, у кого есть `Administration: write`; он может
+    обойти branch protection. Guard на стороне manage-settings: merge
+    разрешён только если PR меняет ровно один data-файл (SPEC.md).
+
+    Диспатч асинхронный: ответ говорит только «запрос принят», поэтому
+    результат проверяется отдельным ожиданием (`wait_pr_merged`).
+    """
+    gh._request(  # noqa: SLF001
+        "POST",
+        f"/repos/{manage_repo}/actions/workflows/spec-merge.yml/dispatches",
+        {
+            "ref": "main",
+            "inputs": {
+                "repo": target_repo,
+                "pr": str(pr_number),
+            },
+        },
+    )
+    return {"dispatched": True, "manage_repo": manage_repo, "pr": pr_number}
+
+
+def wait_pr_merged(
+    gh: GitHub,
+    repo: str,
+    pr_number: int,
+    *,
+    timeout_s: int = 240,
+    interval_s: int = 10,
+) -> dict[str, Any]:
+    """Дождаться merge PR (или понять, что он не слился).
+
+    Merge делает отдельный workflow (Admin App), поэтому результат виден
+    только по состоянию самого PR. Не дожидаемся бесконечно: таймаут ->
+    «merge не подтверждён», PR остаётся открытым (смёржит человек).
+    """
+    deadline = time.time() + max(0, timeout_s)
+    last: dict[str, Any] = {}
+    while True:
+        pr = gh._request("GET", f"/repos/{repo}/pulls/{pr_number}")  # noqa: SLF001
+        last = {
+            "state": pr.get("state"),
+            "merged": bool(pr.get("merged")),
+            "mergeable": pr.get("mergeable"),
+        }
+        if last["merged"] or last["state"] == "closed":
+            return last
+        if time.time() >= deadline:
+            return {**last, "timeout": True}
+        time.sleep(interval_s)
+
+
+def render_spec_merge_note(spec: dict[str, Any]) -> str:
+    """Комментарий в issue о судьбе SPEC PR."""
+    pr = spec.get("pr")
+    lines = ["## SPEC: снимок требований передан в проект", ""]
+    if pr:
+        lines.append(f"- PR: #{pr}")
+    merged = spec.get("merged")
+    if merged:
+        lines.append("- Состояние: **слит автоматически** ✅")
+    elif spec.get("merge_dispatched"):
+        lines.append(
+            "- Состояние: запрос на merge отправлен (Admin App), результат не подтверждён"
+        )
+    elif spec.get("merge_error"):
+        lines.append(f"- Состояние: merge не выполнен — {spec['merge_error']}")
+    else:
+        lines.append("- Состояние: merge не запрашивался")
+    if spec.get("skipped"):
+        lines.append(f"- {spec.get('reason') or 'SPEC уже совпадает — PR не нужен'}")
+    if spec.get("branch"):
+        lines.append(f"- Ветка: `{spec['branch']}`")
+    lines += [
+        "",
+        "Дальше надзор живого проекта идёт от этого SPEC.md "
+        "(расхождение с ним = новое ишью).",
+    ]
+    return "\n".join(lines)
+
+
 def requirements_source(
     gh: GitHub,
     *,
@@ -666,6 +756,11 @@ def main(argv: list[str] | None = None) -> int:
                         help="alias проекта из core/targets (sandbox): задачи "
                              "получают его в заголовке и лейбле target:<alias>, "
                              "иначе dispatch не понимает, в каком репо работать")
+    parser.add_argument("--merge-spec", action="store_true",
+                        help="автоматически слить SPEC PR через доверенный "
+                             "workflow manage / spec-merge (Admin App)")
+    parser.add_argument("--manage-repo", default="free-autonomy-harness/manage-settings",
+                        help="репо с доверенными workflow'ами (merge SPEC PR)")
     args = parser.parse_args(argv)
 
     api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
@@ -771,6 +866,39 @@ def main(argv: list[str] | None = None) -> int:
                     source_issue=args.issue,
                     token=target_token,
                 )
+                # Авто-merge SPEC PR: снимок требований — data-файл, ждать
+                # человека нельзя (жизненный цикл «done» должен идти дальше).
+                if args.merge_spec and spec_result.get("pr"):
+                    manage_token = os.environ.get("MANAGE_TOKEN", "").strip()
+                    if not manage_token:
+                        spec_result["merge_error"] = "нет MANAGE_TOKEN (actions:write на manage-settings)"
+                    else:
+                        manage_gh = GitHub(manage_token)
+                        try:
+                            dispatch_spec_merge(
+                                manage_gh,
+                                manage_repo=args.manage_repo,
+                                target_repo=args.spec_repo,
+                                pr_number=int(spec_result["pr"]),
+                            )
+                            spec_result["merge_dispatched"] = True
+                            spec_result.update(
+                                wait_pr_merged(
+                                    target_gh,
+                                    args.spec_repo,
+                                    int(spec_result["pr"]),
+                                )
+                            )
+                        except Exception as exc:  # noqa: BLE001
+                            spec_result["merge_error"] = (
+                                f"{type(exc).__name__}: {str(exc)[:200]}"
+                            )
+                if spec_result:
+                    core.comment(
+                        args.issue_repo,
+                        args.issue,
+                        render_spec_merge_note(spec_result),
+                    )
             else:
                 print("warning: done verdict but TARGET_TOKEN missing, spec skipped",
                       file=sys.stderr)
