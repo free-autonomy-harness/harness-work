@@ -104,19 +104,61 @@ def known_models() -> str:
     return "\n".join(lines)
 
 
+# Подсказки по профилям verify: эти проверки генерируются в core по
+# фактическому содержимому target, поэтому агент не увидит их в манифесте.
+# Без подсказки агент сдаёт патч, который падает на publish (живой баг
+# lab issue-16: vitest без coverage-провайдера).
+PROFILE_HINTS: dict[str, list[str]] = {
+    "node-vite": [
+        "Профиль `node-vite` проверяется в core до PR и внешним verifier-ом,",
+        "поэтому в коммите обязаны быть:",
+        "- lockfile (`package-lock.json`) в корне — иначе `npm ci` невозможен;",
+        "- scripts `typecheck`, `test` (или `test:coverage`) и `build`;",
+        "- unit-coverage: core запускает `npm run test:coverage` ИЛИ "
+        "`npm test -- --coverage` — для vitest добавь devDependency "
+        "`@vitest/coverage-v8`, иначе проверка падает (MISSING DEPENDENCY);",
+        "- внешний `external/verify`: devDependency `@playwright/test` и "
+        "trusted browser smoke против `vite preview` под base path "
+        "`/<repo>/` — production HTML без `/src/main.tsx`, корректные MIME, "
+        "без console/page/network errors.",
+    ],
+}
+
+
 def verify_checks(raw: str) -> str:
-    """Команды, которые харнес реально выполнит до публикации патча."""
+    """Команды, которые харнес реально выполнит до публикации патча.
+
+    Формат входа: JSON-список проверок манифеста (старый формат) либо
+    объект ``{"checks": [...], "profiles": [...]}`` от `core/dispatch` —
+    тогда после списка добавляются подсказки профилей.
+    """
     if not raw.strip():
         return "(для этого target проверок в манифесте нет)"
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
         return "(не удалось прочитать список проверок)"
-    if not isinstance(data, list) or not data:
+    if isinstance(data, list):
+        checks, profiles = data, []
+    elif isinstance(data, dict):
+        checks = data.get("checks")
+        profiles = data.get("profiles") or []
+    else:
+        return "(не удалось прочитать список проверок)"
+    if not isinstance(checks, list) or not checks:
         return "(для этого target проверок в манифесте нет)"
-    return "\n".join(
-        f"- `{item.get('name', 'check')}`: `{item.get('run', '')}`" for item in data if isinstance(item, dict)
-    )
+    lines = [
+        f"- `{item.get('name', 'check')}`: `{item.get('run', '')}`"
+        for item in checks
+        if isinstance(item, dict)
+    ]
+    if isinstance(profiles, list):
+        for profile in profiles:
+            hint = PROFILE_HINTS.get(str(profile).strip())
+            if hint:
+                lines.append("")
+                lines.extend(hint)
+    return "\n".join(lines)
 
 
 def memory_context(

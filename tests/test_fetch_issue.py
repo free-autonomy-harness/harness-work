@@ -32,6 +32,32 @@ class FetchIssueTest(unittest.TestCase):
         self.assertIn("test -s README.md", text)
         self.assertIn("проверок в манифесте нет", fetch_issue.verify_checks(""))
 
+    def test_verify_checks_dict_payload_adds_node_vite_hints(self) -> None:
+        """Живой баг lab issue-16: агент не знал про node-vite требования."""
+        payload = json.dumps(
+            {
+                "checks": [{"name": "readme-exists", "run": "test -s README.md"}],
+                "profiles": ["node-vite"],
+            }
+        )
+        text = fetch_issue.verify_checks(payload)
+        self.assertIn("readme-exists", text)
+        self.assertIn("Профиль `node-vite`", text)
+        self.assertIn("@vitest/coverage-v8", text)
+        self.assertIn("@playwright/test", text)
+        self.assertIn("package-lock.json", text)
+
+    def test_verify_checks_unknown_profile_ignored(self) -> None:
+        payload = json.dumps({"checks": [], "profiles": ["unknown-x"]})
+        self.assertIn("проверок в манифесте нет", fetch_issue.verify_checks(payload))
+
+    def test_verify_checks_list_payload_still_supported(self) -> None:
+        text = fetch_issue.verify_checks(
+            json.dumps([{"name": "unit", "run": "pytest"}])
+        )
+        self.assertIn("pytest", text)
+        self.assertNotIn("Профиль", text)
+
     def test_memory_disabled_does_not_read_snapshot(self) -> None:
         env = {
             "HARNESS_MEMORY_ENABLED": "false",
