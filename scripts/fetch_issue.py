@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -11,6 +12,24 @@ import urllib.request
 from pathlib import Path
 
 import structured_memory
+
+
+TRUE_VALUES = {"1", "true", "yes", "on"}
+PLAYBOOK_PATH = Path(__file__).resolve().parents[1] / "memory" / "playbook.md"
+
+
+def env_flag(name: str) -> bool:
+    """Прочитать булев флаг окружения в едином для memory-режимов формате."""
+    return os.environ.get(name, "").lower() in TRUE_VALUES
+
+
+def load_playbook(path: Path) -> tuple[str, str]:
+    """Вернуть SHA-256 исходного файла и его непустой UTF-8 текст."""
+    raw = path.read_bytes()
+    text = raw.decode("utf-8").strip()
+    if not text:
+        raise ValueError("playbook must be non-empty UTF-8 text")
+    return hashlib.sha256(raw).hexdigest(), text
 
 
 def api_get(path: str, token: str) -> dict:
@@ -107,46 +126,77 @@ def memory_context(
     title: str,
     body: str,
 ) -> tuple[str, dict[str, object]]:
-    """Shadow/A/B memory: disabled path не читает snapshot и не меняет prompt."""
-    enabled = os.environ.get("HARNESS_MEMORY_ENABLED", "").lower() in {"1", "true", "yes", "on"}
-    shadow = os.environ.get("HARNESS_MEMORY_SHADOW", "").lower() in {"1", "true", "yes", "on"}
+    """Собрать static playbook и retrieval без изменения baseline prompt.
+
+    Playbook не зависит от snapshot. Shadow без ENABLED только наполняет отчёт;
+    при явно включённом ENABLED секции в prompt разрешены, как и прежде.
+    """
+    enabled = env_flag("HARNESS_MEMORY_ENABLED")
+    shadow = env_flag("HARNESS_MEMORY_SHADOW")
+    playbook = env_flag("HARNESS_MEMORY_PLAYBOOK")
+    strict = env_flag("HARNESS_MEMORY_STRICT")
     report: dict[str, object] = {
         "enabled": enabled,
         "shadow": shadow,
+        "playbook": playbook,
+        "playbook_sha256": "",
         "lesson_ids": [],
         "snapshot_sha256": "",
         "filtered": {},
         "error": None,
     }
-    if not enabled and not shadow:
+    if not enabled and not shadow and not playbook:
         return "", report
-    path = Path(
-        os.environ.get("HARNESS_MEMORY_SNAPSHOT")
-        or Path(__file__).resolve().parents[1] / "memory" / "published.json"
-    )
-    try:
-        digest, lessons = structured_memory.load_snapshot(path)
-        filtered: dict[str, object] = {}
-        selected = structured_memory.retrieve(
-            lessons,
-            target=target,
-            title=title,
-            body=body,
-            task_type=os.environ.get("HARNESS_MEMORY_TASK_TYPE", "general"),
-            language=os.environ.get("HARNESS_MEMORY_LANGUAGE", ""),
-            exclude_issue=issue,
-            report=filtered,
+
+    sections: list[str] = []
+    if playbook:
+        path = Path(os.environ.get("HARNESS_MEMORY_PLAYBOOK_PATH") or PLAYBOOK_PATH)
+        try:
+            digest, text = load_playbook(path)
+            report["playbook_sha256"] = digest
+            if enabled or not shadow:
+                sections.append(
+                    "\n\n## Playbook (общие правила работы)\n\n" + text + "\n"
+                )
+        except (OSError, ValueError) as exc:
+            report["error"] = f"{type(exc).__name__}: {exc}"
+            if strict:
+                raise
+
+    if enabled or shadow:
+        path = Path(
+            os.environ.get("HARNESS_MEMORY_SNAPSHOT")
+            or Path(__file__).resolve().parents[1] / "memory" / "published.json"
         )
-        report["filtered"] = filtered
-        report["lesson_ids"] = [item["id"] for item in selected]
-        report["snapshot_sha256"] = digest
-        if enabled:
-            return "\n\n## Structured memory (reference only)\n\n" + structured_memory.render(selected) + "\n", report
-    except (OSError, ValueError, json.JSONDecodeError) as exc:
-        report["error"] = f"{type(exc).__name__}: {exc}"
-        if os.environ.get("HARNESS_MEMORY_STRICT", "").lower() in {"1", "true", "yes", "on"}:
-            raise
-    return "", report
+        try:
+            digest, lessons = structured_memory.load_snapshot(path)
+            filtered: dict[str, object] = {}
+            selected = structured_memory.retrieve(
+                lessons,
+                target=target,
+                title=title,
+                body=body,
+                task_type=os.environ.get("HARNESS_MEMORY_TASK_TYPE", "general"),
+                language=os.environ.get("HARNESS_MEMORY_LANGUAGE", ""),
+                exclude_issue=issue,
+                report=filtered,
+            )
+            report["filtered"] = filtered
+            report["lesson_ids"] = [item["id"] for item in selected]
+            report["snapshot_sha256"] = digest
+            if enabled:
+                sections.append(
+                    "\n\n## Structured memory (reference only)\n\n"
+                    + structured_memory.render(selected)
+                    + "\n"
+                )
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            message = f"{type(exc).__name__}: {exc}"
+            previous = report["error"]
+            report["error"] = f"{previous}; {message}" if previous else message
+            if strict:
+                raise
+    return "".join(sections), report
 
 
 def main(argv: list[str] | None = None) -> int:

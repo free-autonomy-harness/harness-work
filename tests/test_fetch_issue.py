@@ -33,13 +33,20 @@ class FetchIssueTest(unittest.TestCase):
         self.assertIn("проверок в манифесте нет", fetch_issue.verify_checks(""))
 
     def test_memory_disabled_does_not_read_snapshot(self) -> None:
-        with mock.patch.object(fetch_issue.structured_memory, "load_snapshot") as loader:
-            section, report = fetch_issue.memory_context(
-                target="sandbox", issue=10, title="Task", body="Body"
-            )
+        env = {
+            "HARNESS_MEMORY_ENABLED": "false",
+            "HARNESS_MEMORY_SHADOW": "false",
+            "HARNESS_MEMORY_PLAYBOOK": "false",
+        }
+        with mock.patch.dict(os.environ, env, clear=False):
+            with mock.patch.object(fetch_issue.structured_memory, "load_snapshot") as loader:
+                section, report = fetch_issue.memory_context(
+                    target="sandbox", issue=10, title="Task", body="Body"
+                )
         loader.assert_not_called()
         self.assertEqual(section, "")
         self.assertFalse(report["enabled"])
+        self.assertFalse(report["playbook"])
 
     def test_memory_enabled_and_shadow_use_same_retrieval(self) -> None:
         lesson = {
@@ -61,6 +68,7 @@ class FetchIssueTest(unittest.TestCase):
             snapshot.write_text(json.dumps({"version": "v1", "lessons": [lesson]}))
             env = {
                 "HARNESS_MEMORY_ENABLED": "true",
+                "HARNESS_MEMORY_PLAYBOOK": "false",
                 "HARNESS_MEMORY_SNAPSHOT": str(snapshot),
             }
             with mock.patch.dict(os.environ, env, clear=False):
@@ -74,6 +82,7 @@ class FetchIssueTest(unittest.TestCase):
                 {
                     "HARNESS_MEMORY_ENABLED": "false",
                     "HARNESS_MEMORY_SHADOW": "true",
+                    "HARNESS_MEMORY_PLAYBOOK": "false",
                     "HARNESS_MEMORY_SNAPSHOT": str(snapshot),
                 },
                 clear=False,
