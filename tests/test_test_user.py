@@ -7,6 +7,7 @@ import os
 import sys
 import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
 from unittest import mock
 
@@ -127,14 +128,21 @@ class SpecTest(unittest.TestCase):
         calls: list[tuple[str, str, dict | None]] = []
 
         class FakeGH:
+            def get_file(self, repo, path, ref="main"):
+                return None
+
             def _request(self, method, path, data=None):
                 calls.append((method, path, data))
                 if method == "GET" and "/git/ref/heads/" in path:
                     return {"object": {"sha": "a" * 40}}
                 if method == "POST" and path.endswith("/git/refs"):
                     return {"ref": data["ref"]}
+                if method == "GET" and "/contents/SPEC.md" in path:
+                    raise urllib.error.HTTPError(path, 404, "Not Found", None, None)
                 if method == "PUT" and "/contents/SPEC.md" in path:
                     return {"commit": {"sha": "c" * 40}}
+                if method == "GET" and path.endswith("/pulls?state=open&head=o:harness/spec-13"):
+                    return []
                 if method == "POST" and path.endswith("/pulls"):
                     return {"number": 7}
                 raise AssertionError(f"unexpected {method} {path}")
@@ -147,7 +155,9 @@ class SpecTest(unittest.TestCase):
             source_issue=13,
             token="t",
         )
-        self.assertTrue(result["branch"].startswith("harness/spec-13-"))
+        # Стабильная ветка: без метки времени — повторный вердикт обновляет её,
+        # а не создаёт новую (иначе плодились дубли PR).
+        self.assertEqual(result["branch"], "harness/spec-13")
         self.assertEqual(result["commit"], "c" * 40)
         self.assertEqual(result["pr"], 7)
         methods = [(m, p) for m, p, _ in calls]
@@ -155,8 +165,104 @@ class SpecTest(unittest.TestCase):
         self.assertIn(("PUT", "/repos/o/sandbox/contents/SPEC.md"), methods)
         self.assertIn(("POST", "/repos/o/sandbox/pulls"), methods)
         # ветка создана от base main
-        self.assertEqual(calls[0][2], None)
-        self.assertEqual(calls[1][2]["sha"], "a" * 40)
+        ref_call = next(c for c in calls if c[1].endswith("/git/refs"))
+        self.assertEqual(ref_call[2]["sha"], "a" * 40)
+
+    def test_create_spec_pr_skips_when_spec_already_matches(self) -> None:
+        calls: list[tuple[str, str, dict | None]] = []
+
+        class FakeGH:
+            def get_file(self, repo, path, ref="main"):
+                return "# SPEC\n"
+
+            def _request(self, method, path, data=None):
+                calls.append((method, path, data))
+                raise AssertionError(f"unexpected {method} {path}")
+
+        result = tu.create_spec_pr(
+            FakeGH(),  # type: ignore[arg-type]
+            target_repo="o/sandbox",
+            base_branch="main",
+            spec_content="# SPEC\n",
+            source_issue=13,
+            token="t",
+        )
+        self.assertTrue(result["skipped"])
+        self.assertIsNone(result["pr"])
+        self.assertEqual(calls, [])
+
+    def test_create_spec_pr_sends_sha_when_file_exists(self) -> None:
+        calls: list[tuple[str, str, dict | None]] = []
+
+        class FakeGH:
+            def get_file(self, repo, path, ref="main"):
+                return "# SPEC old\n"
+
+            def _request(self, method, path, data=None):
+                calls.append((method, path, data))
+                if method == "GET" and "/git/ref/heads/" in path:
+                    return {"object": {"sha": "a" * 40}}
+                if method == "POST" and path.endswith("/git/refs"):
+                    return {"ref": data["ref"]}
+                if method == "GET" and "/contents/SPEC.md" in path:
+                    # файл уже есть в ветке -> нужен blob sha, иначе GitHub 422
+                    return {"sha": "blob-sha-123"}
+                if method == "PUT" and "/contents/SPEC.md" in path:
+                    return {"commit": {"sha": "c" * 40}}
+                if method == "GET" and "/pulls?state=open" in path:
+                    return []
+                if method == "POST" and path.endswith("/pulls"):
+                    return {"number": 8}
+                raise AssertionError(f"unexpected {method} {path}")
+
+        result = tu.create_spec_pr(
+            FakeGH(),  # type: ignore[arg-type]
+            target_repo="o/sandbox",
+            base_branch="main",
+            spec_content="# SPEC new\n",
+            source_issue=13,
+            token="t",
+        )
+        put = next(c for c in calls if c[0] == "PUT")
+        self.assertEqual(put[2]["sha"], "blob-sha-123")
+        self.assertEqual(result["pr"], 8)
+
+    def test_create_spec_pr_does_not_duplicate_open_pr(self) -> None:
+        calls: list[tuple[str, str, dict | None]] = []
+
+        class FakeGH:
+            def get_file(self, repo, path, ref="main"):
+                return None
+
+            def _request(self, method, path, data=None):
+                calls.append((method, path, data))
+                if method == "GET" and "/git/ref/heads/" in path:
+                    return {"object": {"sha": "a" * 40}}
+                if method == "POST" and path.endswith("/git/refs"):
+                    raise urllib.error.HTTPError(path, 422, "already exists", None, None)
+                if method == "GET" and "/contents/SPEC.md" in path:
+                    raise urllib.error.HTTPError(path, 404, "Not Found", None, None)
+                if method == "PUT" and "/contents/SPEC.md" in path:
+                    return {"commit": {"sha": "c" * 40}}
+                if method == "GET" and "/pulls?state=open" in path:
+                    return [{"number": 11}]
+                if method == "POST" and path.endswith("/pulls"):
+                    raise AssertionError("дубликат PR создавать нельзя")
+                raise AssertionError(f"unexpected {method} {path}")
+
+        result = tu.create_spec_pr(
+            FakeGH(),  # type: ignore[arg-type]
+            target_repo="o/sandbox",
+            base_branch="main",
+            spec_content="# SPEC\n",
+            source_issue=13,
+            token="t",
+        )
+        self.assertEqual(result["pr"], 11)
+        self.assertTrue(result["updated"])
+        self.assertFalse(
+            any(m == "POST" and p.endswith("/pulls") for m, p, _ in calls)
+        )
 
 
 class FallbackChainTest(unittest.TestCase):

@@ -438,27 +438,84 @@ def create_spec_pr(
 
     Доверенный шаг: спецификацию создаёт workflow тестирующего юзера, а не
     агент; PR оператор может посмотреть, но это data-файл, не код.
+
+    Три правила, которые дают живой прогон (были 422 и дубли PR):
+    1) ветка стабильная — `harness/spec-<исходное ишью>`, а не с меткой времени:
+       повторный вердикт обновляет ту же ветку, а не плодит новые;
+    2) обновление файла требует `sha` текущего блоба — без него GitHub
+       отвечает 422 «sha can't be empty» (файл уже есть на main);
+    3) если SPEC.md уже совпадает с содержимым — PR не создаётся вовсе.
     """
     import datetime
 
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
-    branch = f"harness/spec-{source_issue}-{stamp}"
+    branch = f"harness/spec-{source_issue}"
+
+    # 1) SPEC.md уже совпадает -> делать нечего.
+    current = gh.get_file(target_repo, "SPEC.md", ref=base_branch)
+    if current is not None and current.strip() == spec_content.strip():
+        return {
+            "branch": None,
+            "commit": None,
+            "pr": None,
+            "skipped": True,
+            "reason": "SPEC.md уже совпадает с требуемым снимком",
+        }
+
+    # 2) ветка: создать от base или взять существующую.
     base = gh._request("GET", f"/repos/{target_repo}/git/ref/heads/{base_branch}")  # noqa: SLF001
     base_sha = str(base["object"]["sha"])
-    ref = gh._request(  # noqa: SLF001
-        "POST",
-        f"/repos/{target_repo}/git/refs",
-        {"ref": f"refs/heads/{branch}", "sha": base_sha},
-    )
+    try:
+        gh._request(  # noqa: SLF001
+            "POST",
+            f"/repos/{target_repo}/git/refs",
+            {"ref": f"refs/heads/{branch}", "sha": base_sha},
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code != 422:
+            raise
+        ref = gh._request(  # noqa: SLF001
+            "GET", f"/repos/{target_repo}/git/ref/heads/{branch}"
+        )
+        base_sha = str(ref["object"]["sha"])
+
+    # 3) запись файла: если он уже есть в ветке — нужен его blob sha.
+    payload: dict[str, Any] = {
+        "message": f"spec: snapshot requirements from issue #{source_issue}",
+        "content": base64.b64encode(spec_content.encode("utf-8")).decode("ascii"),
+        "branch": branch,
+    }
+    existing: Any = None
+    try:
+        existing = gh._request(  # noqa: SLF001
+            "GET", f"/repos/{target_repo}/contents/SPEC.md?ref={branch}"
+        )
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            raise
+        # файла ещё нет в ветке -> создаём с нуля (без sha)
+    if isinstance(existing, dict) and existing.get("sha"):
+        payload["sha"] = str(existing["sha"])
     spec_sha = gh._request(  # noqa: SLF001
         "PUT",
         f"/repos/{target_repo}/contents/SPEC.md",
-        {
-            "message": f"spec: snapshot requirements from issue #{source_issue}",
-            "content": base64.b64encode(spec_content.encode("utf-8")).decode("ascii"),
-            "branch": branch,
-        },
+        payload,
     )["commit"]["sha"]
+
+    # 4) PR: если для этой ветки уже есть открытый PR — второй не создаём.
+    pulls = gh._request(  # noqa: SLF001
+        "GET",
+        f"/repos/{target_repo}/pulls?state=open&head={target_repo.split('/', 1)[0]}:{branch}",
+    ) or []
+    if pulls:
+        return {
+            "branch": branch,
+            "commit": spec_sha,
+            "pr": int(pulls[0].get("number") or 0),
+            "updated": True,
+            "skipped": False,
+        }
+
     pr = gh._request(
         "POST",
         f"/repos/{target_repo}/pulls",
@@ -473,7 +530,13 @@ def create_spec_pr(
             ),
         },
     )
-    return {"branch": branch, "commit": spec_sha, "pr": pr.get("number")}
+    return {
+        "branch": branch,
+        "commit": spec_sha,
+        "pr": pr.get("number"),
+        "updated": False,
+        "skipped": False,
+    }
 
 
 def pick_queued_tasks(verdict: dict[str, Any]) -> list[dict[str, Any]]:
