@@ -1,0 +1,90 @@
+name: work / cost-report
+
+# P2.3: пересчитать стоимость конкретного прогона и показать её в issue.
+#
+# Основной путь — `work / notify`: он клеит cost-отчёт автоматически при
+# завершении агента. Этот workflow — операции: пересчитать по конкретному
+# прогону (например, агент был killed и notify не отработал), не трогая
+# очередь и не публикуя патч.
+#
+# Пишет ТОЛЬКО блок «Стоимость прогона» в state-комментарий issue; хвост
+# комментария переживает последующие обновления state.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: "id прогона work/agent (из URL запуска)"
+        required: true
+        type: string
+      issue_repo:
+        description: "owner/name репо с issue (например free-autonomy-harness/harness-core)"
+        required: true
+        type: string
+      issue:
+        description: "номер issue"
+        required: true
+        type: string
+      artifact_name:
+        description: "имя артефакта прогона"
+        required: false
+        type: string
+        default: "harness-output"
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: work-cost-report-${{ inputs.issue_repo }}-${{ inputs.issue }}
+  cancel-in-progress: false
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download agent artifact
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: ${{ inputs.artifact_name }}
+          run-id: ${{ inputs.run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          path: artifact
+
+      - name: Core token (комментарий в issue)
+        id: core-token
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ inputs.issue_repo }}
+          permission-issues: write
+
+      - name: Attach cost report
+        env:
+          GH_TOKEN: ${{ steps.core-token.outputs.token }}
+        run: |
+          python scripts/attach_cost.py \
+            --issue-repo "${{ inputs.issue_repo }}" \
+            --issue "${{ inputs.issue }}" \
+            --run-id "${{ inputs.run_id }}" \
+            --work-repo "${{ github.repository }}" \
+            --artifact-dir artifact
+
+      - name: Append report to step summary
+        if: always()
+        run: |
+          if [ -d artifact ]; then
+            echo "### usage-файлы прогона ${{ inputs.run_id }}" >> "$GITHUB_STEP_SUMMARY"
+            ls -1 artifact/usage*.json >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+          fi
