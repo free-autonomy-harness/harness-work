@@ -32,6 +32,16 @@ on:
         required: false
         type: string
         default: "[]"
+      memory_mode:
+        description: "P1.3 A/B: shadow (обычная очередь), baseline, playbook, retrieved"
+        required: false
+        type: choice
+        options:
+          - shadow
+          - baseline
+          - playbook
+          - retrieved
+        default: shadow
 
 permissions:
   contents: read
@@ -103,11 +113,31 @@ jobs:
           BASE_SHA: ${{ inputs.base_sha }}
           ISSUE_REPO: ${{ inputs.issue_repo }}
           VERIFY_JSON: ${{ inputs.verify_json }}
-          # P1.4 shadow: retrieval читает snapshot и пишет отчёт в memory.json,
-          # но prompt остаётся byte-identical baseline (уроки в промпт не идут).
-          # ENABLED включается отдельным шагом после A/B (см. план P1.3).
-          HARNESS_MEMORY_SHADOW: "true"
+          # P1.3: ручной A/B-запуск выбирает режим; core/dispatch не передаёт
+          # input, поэтому обычная очередь остаётся в безопасном shadow.
+          HARNESS_MEMORY_MODE: ${{ inputs.memory_mode || 'shadow' }}
         run: |
+          case "$HARNESS_MEMORY_MODE" in
+            baseline)
+              export HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=false HARNESS_MEMORY_ENABLED=false
+              ;;
+            shadow)
+              # Prompt byte-identical baseline; snapshot только наполняет отчёт.
+              export HARNESS_MEMORY_SHADOW=true HARNESS_MEMORY_PLAYBOOK=false HARNESS_MEMORY_ENABLED=false
+              ;;
+            playbook)
+              # Статический playbook должен реально попасть в prompt, поэтому
+              # shadow здесь выключен (shadow = только отчёт, prompt не менять).
+              export HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=true HARNESS_MEMORY_ENABLED=false
+              ;;
+            retrieved)
+              export HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=false HARNESS_MEMORY_ENABLED=true
+              ;;
+            *)
+              echo "unknown HARNESS_MEMORY_MODE=$HARNESS_MEMORY_MODE" >&2
+              exit 2
+              ;;
+          esac
           mkdir -p out
           python work/scripts/fetch_issue.py \
             --repo "$ISSUE_REPO" \
