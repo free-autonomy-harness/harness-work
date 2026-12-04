@@ -22,10 +22,12 @@ class CostReportWorkflowTest(unittest.TestCase):
     def setUp(self) -> None:
         self.text = WORKFLOW.read_text(encoding="utf-8")
         self.doc = yaml.safe_load(self.text)
+        # YAML 1.1: ключ `on` парсится как True — берём как есть, так и так.
+        self.on = self.doc.get("on", self.doc.get(True, {}))
 
     def test_workflow_exists_and_is_valid_yaml(self) -> None:
-        self.assertIn("workflow_dispatch", self.doc["on"])
-        inputs = self.doc["on"]["workflow_dispatch"]["inputs"]
+        self.assertIn("workflow_dispatch", self.on)
+        inputs = self.on["workflow_dispatch"]["inputs"]
         for name in ("run_id", "issue_repo", "issue"):
             self.assertIn(name, inputs)
 
