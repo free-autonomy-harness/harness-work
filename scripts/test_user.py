@@ -662,6 +662,10 @@ def main(argv: list[str] | None = None) -> int:
                         help="target-репо: при вердикте done — SPEC.md PR туда")
     parser.add_argument("--spec-branch", default="main",
                         help="base-ветка для SPEC PR")
+    parser.add_argument("--target-alias", default="",
+                        help="alias проекта из core/targets (sandbox): задачи "
+                             "получают его в заголовке и лейбле target:<alias>, "
+                             "иначе dispatch не понимает, в каком репо работать")
     args = parser.parse_args(argv)
 
     api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
@@ -724,11 +728,19 @@ def main(argv: list[str] | None = None) -> int:
         core.comment(args.issue_repo, args.issue, comment)
         parent_repo = args.issue_repo
         for task in pick_queued_tasks(verdict):
+            # Заголовок и лейбл должны называть ПРОЕКТ, а не «test-user»:
+            # dispatch берёт target из лейбла target:<alias> (иначе из
+            # заголовка), и «test-user» не разрешается в манифест проекта —
+            # задача падала с «Неизвестный target».
+            prefix = f"[{args.target_alias}]" if args.target_alias else "[test-user]"
+            task_labels = ["harness:backlog"]
+            if args.target_alias:
+                task_labels.append(f"target:{args.target_alias}")
             created = core.create_issue(
                 parent_repo,
-                f"[test-user] {task['title'][:120]}",
+                f"{prefix} {task['title'][:120]}",
                 body=task_body(task, parent_issue=args.issue, parent_repo=parent_repo),
-                labels=["harness:backlog"],
+                labels=task_labels,
             )
             # A4: задача становится саб-ишью родителя. Для линковки нужен
             # внутренний id issue (не номер); нет id в ответе — пропускаем,

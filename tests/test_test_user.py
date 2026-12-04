@@ -620,7 +620,8 @@ class SubIssueLinkTest(unittest.TestCase):
                    "priority": "high", "from_issue": True}],
     })
 
-    def _run_main(self, gh: FakeGH, verdict_raw: str | None = None) -> tuple[int, dict]:
+    def _run_main(self, gh: FakeGH, verdict_raw: str | None = None,
+                  extra_args: list[str] | None = None) -> tuple[int, dict]:
         """main() с подменённым GitHub/скриншотами/ревью; stdout → JSON-сводка."""
         raw = self.VERDICT_RAW if verdict_raw is None else verdict_raw
         with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
@@ -641,6 +642,7 @@ class SubIssueLinkTest(unittest.TestCase):
                 "--issue-repo", "o/core",
                 "--issue", "13",
                 "--out-dir", str(Path(tmp)),
+                *(extra_args or []),
             ])
         return rc, json.loads(out.getvalue())
 
@@ -669,6 +671,63 @@ class SubIssueLinkTest(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("add_sub_issue", [c[0] for c in gh.calls])
         self.assertEqual(summary["queued"][0]["sub_issue_linked"], False)
+
+
+class TargetAliasTest(unittest.TestCase):
+    """Задача тест-юзера должна называть проект, иначе dispatch её не берёт.
+
+    Живой баг: заголовок «[test-user] ...» -> dispatch парсил alias
+    «test-user» -> «Неизвестный target» -> задача падала с harness:failed.
+    """
+
+    VERDICT_RAW = json.dumps({
+        "verdict": "new_tasks",
+        "aligned_with_issue": True,
+        "good": [],
+        "broken": [],
+        "missing": [],
+        "tasks": [{"title": "Добавить base path", "details": "vite.config",
+                   "priority": "high", "from_issue": True}],
+    })
+
+    def _run(self, extra_args: list[str]) -> FakeGH:
+        gh = FakeGH()
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tu, "GitHub", lambda token: gh))
+            stack.enter_context(mock.patch.object(tu, "collect_screenshots",
+                                                  return_value=[]))
+            stack.enter_context(mock.patch.object(
+                tu, "fetch_url", return_value=(200, b"<html></html>")))
+            stack.enter_context(mock.patch.object(
+                tu, "review_with_fallback",
+                return_value=(self.VERDICT_RAW, "model", [])))
+            stack.enter_context(mock.patch.dict(
+                os.environ, {"NVIDIA_API_KEY": "k", "GH_TOKEN": "t"}))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            tu.main([
+                "--live-url", "https://x.test/",
+                "--issue-repo", "o/core",
+                "--issue", "13",
+                "--out-dir", str(Path(tmp)),
+                *extra_args,
+            ])
+        return gh
+
+    def test_task_gets_alias_in_title_and_label(self) -> None:
+        gh = self._run(["--target-alias", "sandbox"])
+        created = [c for c in gh.calls if c[0] == "create_issue"]
+        self.assertEqual(len(created), 1)
+        _, repo, title, labels = created[0]
+        self.assertEqual(repo, "o/core")
+        self.assertTrue(title.startswith("[sandbox] "), title)
+        self.assertIn("target:sandbox", labels)
+        self.assertIn("harness:backlog", labels)
+
+    def test_without_alias_keeps_legacy_prefix(self) -> None:
+        gh = self._run([])
+        created = [c for c in gh.calls if c[0] == "create_issue"]
+        self.assertTrue(created[0][2].startswith("[test-user] "))
+        self.assertNotIn("target:sandbox", created[0][3])
 
 
 class AddSubIssueApiTest(unittest.TestCase):

@@ -24,6 +24,11 @@ on:
         required: false
         type: string
         default: ""
+      target_alias:
+        description: "Alias проекта из core/targets (например sandbox) — задачи получают target:<alias>"
+        required: false
+        type: string
+        default: ""
       dry_run:
         description: "Не писать в GitHub (вердикт только в артефакт)"
         required: false
@@ -99,6 +104,9 @@ jobs:
                 --out-dir out)
           if [ -n "${{ github.event.inputs.spec_repo }}" ]; then
             ARGS+=(--spec-repo "${{ github.event.inputs.spec_repo }}")
+          fi
+          if [ -n "${{ github.event.inputs.target_alias }}" ]; then
+            ARGS+=(--target-alias "${{ github.event.inputs.target_alias }}")
           fi
           if [ "$DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
