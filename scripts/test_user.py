@@ -355,6 +355,9 @@ def parse_verdict(raw: str) -> dict[str, Any]:
     return data
 
 
+VERDICT_COMMENT_MARKER = "<!-- harness-test-user v1 -->"
+
+
 def render_comment(verdict: dict[str, Any], *, live_url: str, shots: list[Path]) -> str:
     """Комментарий в ишью: вердикт глазами пользователя + находки."""
     head = {
@@ -387,9 +390,48 @@ def render_comment(verdict: dict[str, Any], *, live_url: str, shots: list[Path])
             )
     lines += [
         "",
-        "<!-- harness-test-user v1 -->",
+        VERDICT_COMMENT_MARKER,
     ]
     return "\n".join(lines)
+
+
+def _canonical_verdict_comment(body: str) -> str:
+    """Текст полного вердикта без маркера и хвостовых пробелов — для дедупа."""
+    return "\n".join(
+        line.rstrip()
+        for line in str(body or "").splitlines()
+        if VERDICT_COMMENT_MARKER not in line
+    ).strip()
+
+
+def verdict_comment_exists(
+    gh: GitHub,
+    repo: str,
+    issue: int,
+    comment: str,
+) -> bool:
+    """Проверить, что этот же полный вердикт уже опубликован в issue.
+
+    Живой баг 2026-12-04: ручной повтор test-user трижды добавил на #13 один
+    и тот же отчёт. Дневник уже имел дедуп, а учредительное issue — нет.
+    Сравнение по каноническому тексту работает и со старыми комментариями,
+    где маркер был без дополнительного хэша. Ошибка API fail-open: лучше один
+    повторный комментарий, чем потерянный новый вердикт.
+    """
+    try:
+        comments = gh.get_comments(repo, issue)
+    except Exception as exc:  # noqa: BLE001 — ревью не должно падать на дедупе
+        print(
+            f"[test-user] verdict dedup: cannot read {repo}#{issue}: {exc}",
+            file=sys.stderr,
+        )
+        return False
+    expected = _canonical_verdict_comment(comment)
+    return any(
+        VERDICT_COMMENT_MARKER in str(item.get("body") or "")
+        and _canonical_verdict_comment(str(item.get("body") or "")) == expected
+        for item in comments
+    )
 
 
 DIARY_MARKER = "<!-- test-user:verdict -->"
@@ -953,7 +995,13 @@ def main(argv: list[str] | None = None) -> int:
     queued: list[dict[str, Any]] = []
     spec_result: dict[str, Any] | None = None
     if not args.dry_run:
-        core.comment(args.issue_repo, args.issue, comment)
+        if not verdict_comment_exists(core, args.issue_repo, args.issue, comment):
+            core.comment(args.issue_repo, args.issue, comment)
+        else:
+            print(
+                f"[test-user] полный вердикт на #{args.issue} уже опубликован — пропуск",
+                file=sys.stderr,
+            )
         parent_repo = args.issue_repo
         for task in pick_queued_tasks(verdict):
             # Заголовок и лейбл должны называть ПРОЕКТ, а не «test-user»:

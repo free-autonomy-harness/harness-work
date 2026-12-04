@@ -573,6 +573,7 @@ class FakeGH:
 
     def __init__(self) -> None:
         self.calls: list[tuple] = []
+        self.comments: list[dict] = []
         self.create_issue_responses: list[dict] = [{"number": 101, "id": 5001}]
         self.add_sub_issue_results: list = [{"id": 1}]
 
@@ -583,7 +584,7 @@ class FakeGH:
         return {"title": "t", "body": "b"}
 
     def get_comments(self, repo: str, number: int) -> list[dict]:
-        return []
+        return list(self.comments)
 
     def comment(self, repo: str, number: int, body: str) -> dict:
         self.calls.append(("comment", repo, number))
@@ -957,6 +958,72 @@ class DiaryNoteTest(unittest.TestCase):
         self.assertFalse(
             tu.diary_note_exists(GH(), "o/core", 15, alias="sandbox", date_iso="2026-12-04")
         )
+
+
+class VerdictCommentDedupTest(unittest.TestCase):
+    """Полный вердикт не должен дублироваться при повторном test-user run."""
+
+    RAW = json.dumps({
+        "verdict": "done",
+        "aligned_with_issue": True,
+        "good": ["страница работает"],
+        "broken": [],
+        "missing": [],
+        "tasks": [],
+    })
+
+    def _comment(self, raw: str | None = None) -> str:
+        verdict = tu.parse_verdict(raw or self.RAW)
+        return tu.render_comment(verdict, live_url="https://x.test/", shots=[])
+
+    def _run_main(self, gh: FakeGH, raw: str | None = None) -> None:
+        with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+            stack.enter_context(mock.patch.object(tu, "GitHub", lambda token: gh))
+            stack.enter_context(mock.patch.object(tu, "collect_screenshots", return_value=[]))
+            stack.enter_context(mock.patch.object(tu, "fetch_url", return_value=(200, b"<html></html>")))
+            stack.enter_context(mock.patch.object(
+                tu, "review_with_fallback", return_value=(raw or self.RAW, "model", [])))
+            stack.enter_context(mock.patch.dict(
+                os.environ, {"NVIDIA_API_KEY": "k", "GH_TOKEN": "t"}))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            tu.main([
+                "--live-url", "https://x.test/",
+                "--issue-repo", "o/core",
+                "--issue", "13",
+                "--out-dir", str(Path(tmp)),
+            ])
+
+    def test_same_old_comment_is_detected_without_new_hash_marker(self) -> None:
+        gh = FakeGH()
+        gh.comments = [{"body": self._comment()}]
+        self.assertTrue(tu.verdict_comment_exists(gh, "o/core", 13, self._comment()))
+
+    def test_changed_verdict_is_not_a_duplicate(self) -> None:
+        gh = FakeGH()
+        gh.comments = [{"body": self._comment()}]
+        changed = json.dumps({"verdict": "continue", "broken": ["не работает"]})
+        self.assertFalse(tu.verdict_comment_exists(gh, "o/core", 13, self._comment(changed)))
+
+    def test_api_failure_does_not_suppress_new_verdict(self) -> None:
+        class GH:
+            def get_comments(self, repo, number):
+                raise RuntimeError("boom")
+
+        self.assertFalse(tu.verdict_comment_exists(GH(), "o/core", 13, self._comment()))
+
+    def test_main_skips_duplicate_full_report(self) -> None:
+        gh = FakeGH()
+        gh.comments = [{"body": self._comment()}]
+        self._run_main(gh)
+        self.assertEqual([c for c in gh.calls if c[0] == "comment"], [])
+
+    def test_main_posts_changed_full_report(self) -> None:
+        gh = FakeGH()
+        gh.comments = [{"body": self._comment()}]
+        changed = json.dumps({"verdict": "continue", "broken": ["регрессия"]})
+        self._run_main(gh, changed)
+        comments = [c for c in gh.calls if c[0] == "comment"]
+        self.assertEqual(comments, [("comment", "o/core", 13)])
 
 
 if __name__ == "__main__":
