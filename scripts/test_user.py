@@ -626,6 +626,16 @@ class GitHub:
             )
             return None
 
+    def reopen_issue(self, repo: str, number: int) -> Any:
+        """Переоткрыть issue (A4: родитель живёт, пока есть открытые дети)."""
+        return self._request("PATCH", f"/repos/{repo}/issues/{number}", {"state": "open"})
+
+    def remove_label(self, repo: str, number: int, name: str) -> Any:
+        """Снять лейбл с issue."""
+        return self._request(
+            "DELETE", f"/repos/{repo}/issues/{number}/labels/{name.replace(':', '%3A')}"
+        )
+
 
 def dispatch_spec_merge(
     gh: GitHub,
@@ -685,6 +695,48 @@ def wait_pr_merged(
         if time.time() >= deadline:
             return {**last, "timeout": True}
         time.sleep(interval_s)
+
+
+def reopen_parent_for_child(gh: GitHub, repo: str, parent_number: int) -> bool:
+    """Переоткрыть родителя, если он закрыт, а у него открыт ребёнок.
+
+    A4 (FSM): «родитель живёт, пока есть открытые саб-ишью» (1 уровень).
+    Раньше новая задача-саб-ишью появлялась под закрытым родителем с
+    лейблом `harness:done` — дерево задач противоречило само себе.
+
+    Возвращает True, если родитель был переоткрыт.
+    """
+    try:
+        parent = gh.get_issue(repo, parent_number) or {}
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[test-user] reopen parent: cannot read {repo}#{parent_number}: {exc}",
+            file=sys.stderr,
+        )
+        return False
+    if str(parent.get("state") or "").lower() != "closed":
+        return False
+    try:
+        gh.reopen_issue(repo, parent_number)
+        gh.remove_label(repo, parent_number, "harness:done")
+    except Exception as exc:  # noqa: BLE001
+        print(
+            f"[test-user] reopen parent: {repo}#{parent_number} failed: {exc}",
+            file=sys.stderr,
+        )
+        return False
+    try:
+        gh.comment(
+            repo,
+            parent_number,
+            "## Родитель переоткрыт\n\n"
+            "Добавлена новая задача-саб-ишью: родитель снова открыт, "
+            "пока у него есть открытые дети (жизненный цикл A4). "
+            "Надзор требований — от SPEC.md проекта.",
+        )
+    except Exception as exc:  # noqa: BLE001
+        print(f"[test-user] reopen parent: comment failed: {exc}", file=sys.stderr)
+    return True
 
 
 def render_spec_merge_note(spec: dict[str, Any]) -> str:
@@ -846,10 +898,18 @@ def main(argv: list[str] | None = None) -> int:
                 linked = core.add_sub_issue(
                     parent_repo, args.issue, child_id
                 ) is not None
+            reopened = False
+            if linked:
+                # A4 (FSM): родитель живёт, пока есть открытые саб-ишью.
+                # Если родитель был закрыт (harness:done), переоткрываем его
+                # и снимаем лейбл done — иначе дерево задач противоречиво:
+                # открытый ребёнок под закрытым родителем.
+                reopened = reopen_parent_for_child(core, parent_repo, args.issue)
             queued.append({
                 "number": created.get("number"),
                 "title": task["title"],
                 "sub_issue_linked": linked,
+                "parent_reopened": reopened,
             })
         # Вердикт done: ишью закрывается оператором/пайплайном, а требования
         # переносятся в SPEC.md target-репо — дальше надзор от спецификации.

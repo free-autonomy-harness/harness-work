@@ -840,5 +840,56 @@ class SpecMergeTest(unittest.TestCase):
         self.assertIn("merge не выполнен", note)
 
 
+class ReopenParentTest(unittest.TestCase):
+    """A4 (FSM): родитель живёт, пока есть открытые саб-ишью."""
+
+    def test_closed_parent_is_reopened_and_done_label_removed(self) -> None:
+        calls: list[tuple] = []
+
+        class GH:
+            def get_issue(self, repo, number):
+                return {"number": number, "state": "closed"}
+
+            def reopen_issue(self, repo, number):
+                calls.append(("reopen", repo, number))
+
+            def remove_label(self, repo, number, name):
+                calls.append(("remove_label", repo, number, name))
+
+            def comment(self, repo, number, body):
+                calls.append(("comment", repo, number))
+                return {}
+
+        reopened = tu.reopen_parent_for_child(GH(), "o/core", 13)  # type: ignore[arg-type]
+        self.assertTrue(reopened)
+        self.assertIn(("reopen", "o/core", 13), calls)
+        self.assertIn(("remove_label", "o/core", 13, "harness:done"), calls)
+        self.assertTrue(any(c[0] == "comment" for c in calls))
+
+    def test_open_parent_is_not_touched(self) -> None:
+        calls: list[tuple] = []
+
+        class GH:
+            def get_issue(self, repo, number):
+                return {"number": number, "state": "open"}
+
+            def reopen_issue(self, repo, number):
+                calls.append(("reopen", repo, number))
+
+            def remove_label(self, repo, number, name):
+                calls.append(("remove_label", repo, number, name))
+
+        reopened = tu.reopen_parent_for_child(GH(), "o/core", 13)  # type: ignore[arg-type]
+        self.assertFalse(reopened)
+        self.assertEqual(calls, [])
+
+    def test_api_error_does_not_raise(self) -> None:
+        class GH:
+            def get_issue(self, repo, number):
+                raise RuntimeError("boom")
+
+        self.assertFalse(tu.reopen_parent_for_child(GH(), "o/core", 13))  # type: ignore[arg-type]
+
+
 if __name__ == "__main__":
     unittest.main()
