@@ -891,5 +891,73 @@ class ReopenParentTest(unittest.TestCase):
         self.assertFalse(tu.reopen_parent_for_child(GH(), "o/core", 13))  # type: ignore[arg-type]
 
 
+class DiaryNoteTest(unittest.TestCase):
+    """A3: сводка вердикта уходит в дневник, дедуп по «проект + дата»."""
+
+    VERDICT = {"verdict": "done", "good": ["ок"], "broken": [], "missing": [], "tasks": []}
+
+    def test_note_has_marker_and_fields(self) -> None:
+        note = tu.render_diary_note(
+            self.VERDICT,
+            live_url="https://example.test/",
+            alias="sandbox",
+            issue_repo="o/core",
+            issue=13,
+            queued_count=2,
+            date_iso="2026-12-04",
+        )
+        self.assertIn(tu.DIARY_MARKER, note)
+        self.assertIn("- Проект: sandbox", note)
+        self.assertIn("- Вердикт: done ✅", note)
+        self.assertIn("- Дата: 2026-12-04", note)
+        self.assertIn("- Расхождений: 0", note)
+        self.assertIn("- Новых задач: 2", note)
+        self.assertIn("- Ишью: https://github.com/o/core/issues/13", note)
+
+    def test_note_counts_broken_and_missing_as_mismatches(self) -> None:
+        verdict = {"verdict": "continue", "broken": ["a"], "missing": ["b", "c"]}
+        note = tu.render_diary_note(
+            verdict,
+            live_url="https://example.test/",
+            alias="sandbox",
+            issue_repo="o/core",
+            issue=13,
+            queued_count=0,
+            date_iso="2026-12-04",
+        )
+        self.assertIn("- Расхождений: 3", note)
+        self.assertIn("- Вердикт: continue ⚠️", note)
+
+    def test_dedup_detects_existing_note(self) -> None:
+        class GH:
+            def get_comments(self, repo, number):
+                return [{"body": tu.DIARY_MARKER + "\n- Проект: sandbox\n- Дата: 2026-12-04\n"}]
+
+        self.assertTrue(
+            tu.diary_note_exists(GH(), "o/core", 15, alias="sandbox", date_iso="2026-12-04")
+        )
+
+    def test_dedup_allows_other_project_or_date(self) -> None:
+        class GH:
+            def get_comments(self, repo, number):
+                return [{"body": tu.DIARY_MARKER + "\n- Проект: demo\n- Дата: 2026-12-04\n"}]
+
+        self.assertFalse(
+            tu.diary_note_exists(GH(), "o/core", 15, alias="sandbox", date_iso="2026-12-04")
+        )
+        self.assertFalse(
+            tu.diary_note_exists(GH(), "o/core", 15, alias="demo", date_iso="2026-12-05")
+        )
+
+    def test_dedup_api_error_does_not_raise(self) -> None:
+        class GH:
+            def get_comments(self, repo, number):
+                raise RuntimeError("boom")
+
+        self.assertFalse(
+            tu.diary_note_exists(GH(), "o/core", 15, alias="sandbox", date_iso="2026-12-04")
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

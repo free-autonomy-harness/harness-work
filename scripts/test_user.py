@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import datetime
 import json
 import os
 import re
@@ -391,6 +392,80 @@ def render_comment(verdict: dict[str, Any], *, live_url: str, shots: list[Path])
     return "\n".join(lines)
 
 
+DIARY_MARKER = "<!-- test-user:verdict -->"
+
+VERDICT_LABELS = {
+    "done": "done ✅",
+    "continue": "continue ⚠️",
+    "new_tasks": "new_tasks 🧪",
+}
+
+
+def render_diary_note(
+    verdict: dict[str, Any],
+    *,
+    live_url: str,
+    alias: str,
+    issue_repo: str,
+    issue: int,
+    queued_count: int,
+    date_iso: str,
+) -> str:
+    """Короткая сводка вердикта для дневника (A3).
+
+    Дневной дайджест (`core/scripts/daily.py`) читает такие комментарии по
+    маркеру `<!-- test-user:verdict -->` — отсюда владелец видит, что
+    произошло с живыми проектами, не открывая каждый ишью.
+
+    Формат — список `- Ключ: значение`: ключи фиксированы, чтобы дайджест
+    мог их разобрать (`parse_test_user_fields`).
+    """
+    token = str(verdict.get("verdict") or "")
+    broken = len(verdict.get("broken") or []) + len(verdict.get("missing") or [])
+    lines = [
+        DIARY_MARKER,
+        "",
+        f"- Проект: {alias or '—'}",
+        f"- Вердикт: {VERDICT_LABELS.get(token, token or '—')}",
+        f"- Дата: {date_iso}",
+        f"- Расхождений: {broken}",
+        f"- Новых задач: {queued_count}",
+        f"- Живой URL: {live_url}",
+        f"- Ишью: https://github.com/{issue_repo}/issues/{issue}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def diary_note_exists(
+    gh: GitHub,
+    repo: str,
+    issue: int,
+    *,
+    alias: str,
+    date_iso: str,
+) -> bool:
+    """Есть ли уже сводка по этому проекту за эту дату (дедуп).
+
+    Дневной цикл запускает тест-юзера раз в сутки на проект, но ручные
+    перезапуски не должны превращать дневник в спам.
+    """
+    try:
+        comments = gh.get_comments(repo, issue)
+    except Exception as exc:  # noqa: BLE001 — дневник не должен ронять ревью
+        print(
+            f"[test-user] diary dedup: cannot read {repo}#{issue}: {exc}",
+            file=sys.stderr,
+        )
+        return False
+    for comment in comments:
+        body = str(comment.get("body") or "")
+        if DIARY_MARKER not in body:
+            continue
+        if f"- Проект: {alias}" in body and f"- Дата: {date_iso}" in body:
+            return True
+    return False
+
+
 def task_body(task: dict[str, Any], *, parent_issue: int, parent_repo: str) -> str:
     return (
         f"Задача от тестирующего юзера (автономный ревью проекта).\n\n"
@@ -447,8 +522,6 @@ def create_spec_pr(
        отвечает 422 «sha can't be empty» (файл уже есть на main);
     3) если SPEC.md уже совпадает с содержимым — PR не создаётся вовсе.
     """
-    import datetime
-
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
     branch = f"harness/spec-{source_issue}"
 
@@ -813,6 +886,10 @@ def main(argv: list[str] | None = None) -> int:
                              "workflow manage / spec-merge (Admin App)")
     parser.add_argument("--manage-repo", default="free-autonomy-harness/manage-settings",
                         help="репо с доверенными workflow'ами (merge SPEC PR)")
+    parser.add_argument("--diary-repo", default="",
+                        help="репо-дневник (по умолчанию --issue-repo)")
+    parser.add_argument("--diary-issue", type=int, default=0,
+                        help="issue-дневник: туда пишем сводку вердикта (A3)")
     args = parser.parse_args(argv)
 
     api_key = os.environ.get("NVIDIA_API_KEY", "").strip()
@@ -962,6 +1039,34 @@ def main(argv: list[str] | None = None) -> int:
             else:
                 print("warning: done verdict but TARGET_TOKEN missing, spec skipped",
                       file=sys.stderr)
+        # A3: сводка вердикта — в дневник. Дневной дайджест читает её по
+        # маркеру и показывает владельцу, что произошло с живыми проектами.
+        if args.diary_issue:
+            diary_repo = args.diary_repo or args.issue_repo
+            date_iso = datetime.datetime.now(datetime.timezone.utc).date().isoformat()
+            alias = args.target_alias or ""
+            if not diary_note_exists(
+                core, diary_repo, args.diary_issue,
+                alias=alias, date_iso=date_iso,
+            ):
+                core.comment(
+                    diary_repo,
+                    args.diary_issue,
+                    render_diary_note(
+                        verdict,
+                        live_url=args.live_url,
+                        alias=alias,
+                        issue_repo=args.issue_repo,
+                        issue=args.issue,
+                        queued_count=len(queued),
+                        date_iso=date_iso,
+                    ),
+                )
+            else:
+                print(
+                    f"[test-user] diary: сводка за {date_iso} уже есть — пропуск",
+                    file=sys.stderr,
+                )
     else:
         queued = pick_queued_tasks(verdict)
 

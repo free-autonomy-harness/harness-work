@@ -34,6 +34,11 @@ on:
         required: false
         type: boolean
         default: false
+      diary_issue:
+        description: "issue-дневник в core: туда пишем сводку вердикта (A3)"
+        required: false
+        type: string
+        default: ""
       dry_run:
         description: "Не писать в GitHub (вердикт только в артефакт)"
         required: false
@@ -130,6 +135,9 @@ jobs:
           fi
           if [ "${{ github.event.inputs.merge_spec }}" = "true" ]; then
             ARGS+=(--merge-spec)
+          fi
+          if [ -n "${{ github.event.inputs.diary_issue }}" ]; then
+            ARGS+=(--diary-issue "${{ github.event.inputs.diary_issue }}")
           fi
           if [ "$DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)
