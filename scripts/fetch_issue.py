@@ -282,6 +282,9 @@ def main(argv: list[str] | None = None) -> int:
             "BASE_SHA": args.base_sha,
             "ISSUE": args.issue,
             "ITERATION": iteration,
+            # Реальный лимит продолжений из того же env, что и в core
+            # (MAX_ITERATIONS): хардкод "/ 7" в шаблоне вводил агента в заблуждение.
+            "MAX_ITERATIONS": os.environ.get("HARNESS_MAX_CONTINUES_PER_ISSUE", "30"),
             "STATE": (
                 json.dumps(state, indent=2, ensure_ascii=False)
                 if state

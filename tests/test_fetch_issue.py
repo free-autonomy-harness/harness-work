@@ -133,6 +133,18 @@ class FetchIssueTest(unittest.TestCase):
         )
         self.assertEqual(text, "A=x B=y")
 
+    def test_prompt_template_has_no_hardcoded_iteration_limit(self) -> None:
+        """Живой баг аудита CAPABILITIES: шаблон показывал агенту «/ 7» при
+        реальном лимите 30 (MAX_ITERATIONS) — агент мог завершиться раньше."""
+        template = (SCRIPTS / "prompt.md").read_text(encoding="utf-8")
+        self.assertNotIn("/ 7", template)
+        self.assertIn("{{MAX_ITERATIONS}}", template)
+        with mock.patch.dict(os.environ, {"HARNESS_MAX_CONTINUES_PER_ISSUE": "30"}):
+            rendered = fetch_issue.render(
+                template, {"ITERATION": 2, "MAX_ITERATIONS": os.environ["HARNESS_MAX_CONTINUES_PER_ISSUE"]}
+            )
+        self.assertIn("Iteration: 2 / 30", rendered)
+
     def test_load_state_reads_latest_marker(self) -> None:
         calls: list[str] = []
 

@@ -3,7 +3,7 @@
 Target: {{TARGET}}
 Base SHA: {{BASE_SHA}}
 Issue: #{{ISSUE}}
-Iteration: {{ITERATION}} / 7
+Iteration: {{ITERATION}} / {{MAX_ITERATIONS}}
 
 ## State from previous run
 
