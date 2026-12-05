@@ -128,10 +128,13 @@ jobs:
             playbook)
               # Статический playbook должен реально попасть в prompt, поэтому
               # shadow здесь выключен (shadow = только отчёт, prompt не менять).
-              export HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=true HARNESS_MEMORY_ENABLED=false
+              # Strict: пропавший playbook — ошибка эксперимента, не baseline.
+              export HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=true HARNESS_MEMORY_ENABLED=false HARNESS_MEMORY_STRICT=true
               ;;
             retrieved)
-              export HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=false HARNESS_MEMORY_ENABLED=true
+              # Strict: пустой/битый snapshot не должен молча превратить
+              # retrieved-прогон в baseline и испортить A/B.
+              export HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=false HARNESS_MEMORY_ENABLED=true HARNESS_MEMORY_STRICT=true
               ;;
             *)
               echo "unknown HARNESS_MEMORY_MODE=$HARNESS_MEMORY_MODE" >&2

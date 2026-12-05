@@ -40,14 +40,26 @@ class AgentMemoryModeWorkflowTest(unittest.TestCase):
         expected = {
             "baseline": "HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=false HARNESS_MEMORY_ENABLED=false",
             "shadow": "HARNESS_MEMORY_SHADOW=true HARNESS_MEMORY_PLAYBOOK=false HARNESS_MEMORY_ENABLED=false",
-            "playbook": "HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=true HARNESS_MEMORY_ENABLED=false",
-            "retrieved": "HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=false HARNESS_MEMORY_ENABLED=true",
+            "playbook": "HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=true HARNESS_MEMORY_ENABLED=false HARNESS_MEMORY_STRICT=true",
+            "retrieved": "HARNESS_MEMORY_SHADOW=false HARNESS_MEMORY_PLAYBOOK=false HARNESS_MEMORY_ENABLED=true HARNESS_MEMORY_STRICT=true",
         }
         for mode, flags in expected.items():
             with self.subTest(mode=mode):
                 self.assertIn(f"{mode})", script)
                 self.assertIn(flags, script)
         self.assertNotIn('HARNESS_MEMORY_SHADOW: "true"', self.prompt_step["env"])
+
+    def test_experiment_modes_fail_loudly_on_missing_memory(self) -> None:
+        """baseline/shadow не strict; playbook/retrieved не деградируют молча."""
+        script = self.prompt_step["run"]
+        self.assertEqual(script.count("HARNESS_MEMORY_STRICT=true"), 2)
+        for mode in ("baseline", "shadow", "playbook", "retrieved"):
+            branch = script.split(f"{mode})", 1)[1].split(";;", 1)[0]
+            with self.subTest(mode=mode):
+                if mode in ("playbook", "retrieved"):
+                    self.assertIn("HARNESS_MEMORY_STRICT=true", branch)
+                else:
+                    self.assertNotIn("HARNESS_MEMORY_STRICT", branch)
 
 
 if __name__ == "__main__":
