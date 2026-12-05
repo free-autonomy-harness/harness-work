@@ -19,7 +19,10 @@ REQUIRED = {
     "id", "target", "task_type", "language", "symptom", "cause",
     "action", "verify_evidence", "source_run", "created_at",
 }
-ALLOWED = REQUIRED | {"source_issue", "status", "supersedes", "ttl_days", "outcomes"}
+ALLOWED = REQUIRED | {
+    "source_issue", "status", "supersedes", "ttl_days", "outcomes",
+    "evidence_contrast",  # P-H2.4: опционально, обязательно только на publish-пути
+}
 TEXT_FIELDS = ("symptom", "cause", "action", "verify_evidence")
 OUTCOME_COUNTS = ("successes", "failures")
 OUTCOME_FLAGS = ("reverted", "negative")
@@ -60,6 +63,11 @@ def validate_lesson(raw: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("invalid lesson id")
     for field in TEXT_FIELDS:
         lesson[field] = _text(raw[field], field)
+    if "evidence_contrast" in lesson:
+        # P-H2.4: поле опциональное (в ALLOWED, не в REQUIRED) — живой снапшот
+        # из уроков без него обязан оставаться валидным для retrieval. Валидируем
+        # только если присутствует; обязательность — на publish-пути в core.
+        lesson["evidence_contrast"] = _text(raw["evidence_contrast"], "evidence_contrast", 800)
     if lesson.get("status", "published") != "published":
         raise ValueError("only published lessons can be retrieved")
     lesson["status"] = "published"
