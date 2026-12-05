@@ -47,6 +47,14 @@ class FetchIssueTest(unittest.TestCase):
         self.assertIn("@playwright/test", text)
         self.assertIn("package-lock.json", text)
 
+    def test_verify_checks_profile_only_payload_still_renders_hints(self) -> None:
+        """Профиль без явных команд не должен прятать свои требования."""
+        payload = json.dumps({"checks": [], "profiles": ["node-vite"]})
+        text = fetch_issue.verify_checks(payload)
+        self.assertNotIn("проверок в манифесте нет", text)
+        self.assertIn("Профиль `node-vite`", text)
+        self.assertIn("@vitest/coverage-v8", text)
+
     def test_verify_checks_unknown_profile_ignored(self) -> None:
         payload = json.dumps({"checks": [], "profiles": ["unknown-x"]})
         self.assertIn("проверок в манифесте нет", fetch_issue.verify_checks(payload))

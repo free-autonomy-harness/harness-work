@@ -145,19 +145,22 @@ def verify_checks(raw: str) -> str:
         profiles = data.get("profiles") or []
     else:
         return "(не удалось прочитать список проверок)"
-    if not isinstance(checks, list) or not checks:
-        return "(для этого target проверок в манифесте нет)"
-    lines = [
-        f"- `{item.get('name', 'check')}`: `{item.get('run', '')}`"
-        for item in checks
-        if isinstance(item, dict)
-    ]
+    lines: list[str] = []
+    if isinstance(checks, list):
+        lines = [
+            f"- `{item.get('name', 'check')}`: `{item.get('run', '')}`"
+            for item in checks
+            if isinstance(item, dict)
+        ]
     if isinstance(profiles, list):
         for profile in profiles:
             hint = PROFILE_HINTS.get(str(profile).strip())
             if hint:
-                lines.append("")
+                if lines:
+                    lines.append("")
                 lines.extend(hint)
+    if not lines:
+        return "(для этого target проверок в манифесте нет)"
     return "\n".join(lines)
 
 
