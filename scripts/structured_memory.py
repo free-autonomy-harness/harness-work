@@ -140,17 +140,23 @@ def eligible_lessons(
             continue
         try:
             newer = parse_created_at(raw.get("created_at"))
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, OverflowError):
             continue
         if target_id in superseded:
             continue
         for other in lessons:
-            if (
-                isinstance(other, dict)
-                and other.get("id") == target_id
-                and str(other.get("created_at") or "") != str(raw.get("created_at"))
-                and parse_created_at(other.get("created_at")) <= newer
-            ):
+            if not isinstance(other, dict) or other.get("id") != target_id:
+                continue
+            try:
+                older = parse_created_at(other.get("created_at"))
+            except (ValueError, TypeError, OverflowError):
+                # Дата замещаемого урока битая: замещение по дате не
+                # подтверждается, а retrieve() не должен падать на таком
+                # снапшоте (fail-closed, как и остальные уроки).
+                continue
+            if older < newer:
+                # Замещает только строго более поздний момент: один и тот же
+                # момент в другой tz (или сам урок) замещением не считается.
                 superseded.add(target_id)
                 break
 

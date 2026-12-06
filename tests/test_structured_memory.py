@@ -149,6 +149,52 @@ class RetrievalEnforcementTest(unittest.TestCase):
         self.assertNotIn("superseded", report["skipped"])
         self.assertEqual(report["skipped"].get("invalid"), 1)
 
+    def test_retrieve_survives_bad_superseded_date(self) -> None:
+        # Битая дата у ЗАМЕЩАЕМОГО урока не роняет retrieve(): замещение по
+        # дате не подтверждается, урок без валидной даты отбраковывается
+        # как invalid (не как superseded).
+        for bad in (
+            "not-a-date",
+            "2026-12-02T00:00:00",  # naive
+            None,  # даты нет вовсе
+            "0001-01-01T00:00:00+23:59",  # OverflowError в astimezone
+        ):
+            with self.subTest(bad=bad):
+                replacement = lesson(
+                    id="pages-source-only-v2",
+                    supersedes="pages-source-only",
+                    created_at="2026-12-05T00:00:00Z",
+                )
+                found, report = self.retrieve([lesson(created_at=bad), replacement])
+                self.assertEqual([item["id"] for item in found], ["pages-source-only-v2"])
+                self.assertNotIn("superseded", report["skipped"])
+                self.assertEqual(report["skipped"].get("invalid"), 1)
+
+    def test_same_moment_other_tz_not_supersede(self) -> None:
+        # Один и тот же момент в разных tz — не «более поздняя» дата:
+        # замещения нет, оба урока остаются пригодными.
+        same_moment = lesson(
+            id="pages-source-only-v2",
+            supersedes="pages-source-only",
+            created_at="2026-12-02T02:00:00+02:00",  # == 2026-12-02T00:00:00Z
+        )
+        found, report = self.retrieve([lesson(), same_moment])
+        self.assertEqual(
+            sorted(item["id"] for item in found),
+            ["pages-source-only", "pages-source-only-v2"],
+        )
+        self.assertNotIn("superseded", report["skipped"])
+
+        # Контраст: строго более поздний момент в другой tz замещает.
+        strictly_later = lesson(
+            id="pages-source-only-v2",
+            supersedes="pages-source-only",
+            created_at="2026-12-02T03:00:00+02:00",  # 01:00Z > 00:00Z
+        )
+        found, report = self.retrieve([lesson(), strictly_later])
+        self.assertEqual([item["id"] for item in found], ["pages-source-only-v2"])
+        self.assertEqual(report["skipped"], {"superseded": 1})
+
     def test_outcome_gates(self) -> None:
         blocked = {
             "negative": lesson(outcomes={"successes": 2, "negative": True}),
