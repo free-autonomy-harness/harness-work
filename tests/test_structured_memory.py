@@ -308,3 +308,33 @@ class EvidenceContrastTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StrictValidationTest(unittest.TestCase):
+    """Publish-путь (strict=True) ловит «голые» токены без KEY=-префикса;
+    retrieval (strict по умолчанию False) живой снапшот не ломает."""
+
+    SECRET = "nvapi-ABCDEFGHIJKLMNOPQRSTUVWXYZ12345"
+
+    def test_strict_rejects_bare_high_confidence_tokens(self):
+        for bad in (
+            f"token was {self.SECRET} in output",
+            "ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZ1234",
+            "AKIAIOSFODNN7EXAMPLE",
+            "-----BEGIN PRIVATE KEY-----",
+            "password=hunter2",
+            "CLIENT_SECRET: abc123",
+        ):
+            with self.subTest(bad=bad[:12]):
+                with self.assertRaises(ValueError):
+                    memory.validate_lesson(lesson(symptom=bad), strict=True)
+
+    def test_default_mode_still_accepts_for_retrieval(self):
+        # Retrieval живого снапшота не применяет strict-правила.
+        lesson_obj = lesson(symptom=f"видимый токен {self.SECRET} в логах")
+        out = memory.validate_lesson(lesson_obj)
+        self.assertEqual(out["id"], "pages-source-only")
+
+    def test_strict_keeps_valid_lesson(self):
+        out = memory.validate_lesson(lesson(), strict=True)
+        self.assertEqual(out["id"], "pages-source-only")

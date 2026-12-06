@@ -32,6 +32,18 @@ FORBIDDEN = re.compile(
     r"(?:API_KEY|SECRET|TOKEN)\s*[=:]|<script|harness:task",
     re.IGNORECASE,
 )
+# Расширенные высоконадёжные маркеры секретов. Только для публикации НОВЫХ
+# уроков (strict=True); retrieval живого снапшота их не применяет — иначе
+# старые уроки, написанные до этого правила, могли бы стать невалидны.
+STRICT_FORBIDDEN = re.compile(
+    r"nvapi-[A-Za-z0-9_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|"
+    r"sk-[A-Za-z0-9_-]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|"
+    r"-----BEGIN [A-Z ]*PRIVATE KEY-----|"
+    r"(?:Bearer|bearer)\s+[A-Za-z0-9._-]{20,}|"
+    r"(?:API[_-]?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PWD|PRIVATE[_-]?KEY|"
+    r"CLIENT[_-]?SECRET|ACCESS[_-]?KEY|AUTH[_-]?TOKEN)[A-Za-z0-9_]*\s*[:=]",
+    re.IGNORECASE,
+)
 TOKEN = re.compile(r"[a-zA-Zа-яА-Я0-9_+-]{3,}")
 STOP = {
     "the", "and", "for", "with", "this", "that", "from", "into", "when",
@@ -50,9 +62,24 @@ def _text(value: Any, field: str, limit: int = 800) -> str:
     return value
 
 
-def validate_lesson(raw: dict[str, Any]) -> dict[str, Any]:
+def _strings(obj: Any) -> list[str]:
+    """Все строки из произвольно вложенной структуры (для strict-проверки)."""
+    if isinstance(obj, str):
+        return [obj]
+    if isinstance(obj, dict):
+        return [s for v in obj.values() for s in _strings(v)]
+    if isinstance(obj, (list, tuple)):
+        return [s for v in obj for s in _strings(v)]
+    return [str(obj)] if obj is not None else []
+
+
+def validate_lesson(raw: dict[str, Any], strict: bool = False) -> dict[str, Any]:
     if not isinstance(raw, dict) or not REQUIRED <= set(raw) or set(raw) - ALLOWED:
         raise ValueError("invalid lesson schema")
+    if strict:
+        for text in _strings(raw):
+            if STRICT_FORBIDDEN.search(text):
+                raise ValueError("lesson contains high-confidence secret material")
     lesson = dict(raw)
     for field in ("id", "target", "task_type", "source_run", "created_at"):
         lesson[field] = _text(raw[field], field, 200)
