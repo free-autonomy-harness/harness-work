@@ -4,6 +4,12 @@
 ``work/agent`` как ``target_repo``. Этот тест фиксирует контракт между YAML
 манифеста и scope токена: wildcard/``all`` запрещён, а пустой target не может
 превратить запрос в токен на всю установку.
+
+Runtime-часть контракта (валидация формата, immune-list, дедупликация)
+исполняется в ``work/scripts/resolve_token_repos.py`` и покрыта
+``work/tests/test_resolve_token_repos.py``; здесь фиксируется только
+статическая проводка workflow: resolve ДО create-github-app-token, токены
+берут scope из его output.
 """
 from __future__ import annotations
 
@@ -56,7 +62,7 @@ class AgentTokenScopeTest(unittest.TestCase):
             step for step in cls.steps if step.get("id") == "target-token"
         )
         cls.resolve_step = next(
-            step for step in cls.steps if step.get("id") == "repos"
+            step for step in cls.steps if step.get("id") == "resolve"
         )
 
     def test_agent_token_scoped_to_target_repo(self) -> None:
@@ -70,19 +76,50 @@ class AgentTokenScopeTest(unittest.TestCase):
         self.assertNotEqual(repositories.lower(), "all")
         self.assertEqual(
             repositories,
-            "${{ steps.repos.outputs.target_name }}",
-            "target token must use the repository resolved from target_repo",
+            "${{ steps.resolve.outputs.repositories }}",
+            "token scope must come from the resolve step (guarded script)",
         )
 
-        # target_repo приходит из repo в target YAML-манифесте.
+        # Resolve-шаг идёт ДО первого create-github-app-token и считает scope
+        # исполняемым скриптом с immune-фильтром, а не shell-подстановкой.
+        step_ids = [step.get("id") or step.get("name") for step in self.steps]
+        resolve_index = step_ids.index("resolve")
+        token_indexes = [
+            i
+            for i, step in enumerate(self.steps)
+            if str(step.get("uses", "")).startswith("actions/create-github-app-token")
+        ]
+        self.assertTrue(token_indexes, "expected at least one create-github-app-token step")
+        for index in token_indexes:
+            self.assertLess(
+                resolve_index,
+                index,
+                "resolve step must run before every create-github-app-token step",
+            )
+
+        # target_repo приходит из repo в target YAML-манифесте; immune-list
+        # передаётся в скрипт явно (harness-verify / manage-settings).
         self.assertEqual(
             self.resolve_step["env"]["TARGET_REPO"],
             "${{ inputs.target_repo }}",
         )
+        self.assertEqual(
+            self.resolve_step["env"]["ISSUE_REPO"],
+            "${{ inputs.issue_repo }}",
+        )
+        self.assertEqual(
+            self.resolve_step["env"]["IMMUNE_LIST"],
+            ",".join(sorted(IMMUNE_REPOS)),
+        )
         self.assertIn(
-            "target_name=${TARGET_REPO#*/}",
+            "resolve_token_repos.py",
             self.resolve_step["run"],
-            "scope must be the bare repository name from the manifest",
+            "scope must be computed by the guarded resolver script",
+        )
+        self.assertIn(
+            "--immune-list",
+            self.resolve_step["run"],
+            "resolver must receive the immune list explicitly",
         )
         for manifest in target_manifests():
             repo = str(manifest.get("repo") or "").strip()
