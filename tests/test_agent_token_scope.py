@@ -111,10 +111,21 @@ class AgentTokenScopeTest(unittest.TestCase):
             self.resolve_step["env"]["IMMUNE_LIST"],
             ",".join(sorted(IMMUNE_REPOS)),
         )
+        # create-github-app-token получает `owner:` отдельно и ждёт имена без
+        # owner; resolver обязан отдать ровно имя и сверить owner.
+        self.assertEqual(
+            self.resolve_step["env"]["OWNER"],
+            "${{ github.repository_owner }}",
+        )
         self.assertIn(
             "resolve_token_repos.py",
             self.resolve_step["run"],
             "scope must be computed by the guarded resolver script",
+        )
+        self.assertIn(
+            "--owner",
+            self.resolve_step["run"],
+            "resolver must verify the repository owner",
         )
         self.assertIn(
             "--immune-list",

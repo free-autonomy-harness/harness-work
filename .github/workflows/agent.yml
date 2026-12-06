@@ -76,11 +76,13 @@ jobs:
         env:
           TARGET_REPO: ${{ inputs.target_repo }}
           ISSUE_REPO: ${{ inputs.issue_repo }}
+          OWNER: ${{ github.repository_owner }}
           IMMUNE_LIST: free-autonomy-harness/harness-verify,free-autonomy-harness/manage-settings
         run: |
           repos=$(python3 work/scripts/resolve_token_repos.py \
             --target-repo "$TARGET_REPO" \
             --issue-repo "$ISSUE_REPO" \
+            --owner "$OWNER" \
             --immune-list "$IMMUNE_LIST")
           echo "repositories=$repos" >> "$GITHUB_OUTPUT"
 

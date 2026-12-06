@@ -1,7 +1,8 @@
 """Runtime-проверка scope для actions/create-github-app-token.
 
-``work/scripts/resolve_token_repos.py`` считает список ``owner/name``
-репозиториев для токена агента. Статический YAML-тест
+``work/scripts/resolve_token_repos.py`` считает список имён репозиториев
+(без owner — так требует ``actions/create-github-app-token`` с ``owner:``)
+для токена агента. Статический YAML-тест
 (``test_agent_token_scope.py``) фиксирует проводку workflow; этот модуль
 исполняет сам скрипт и проверяет runtime-инвариант: immune-репозитории
 (``harness-verify``, ``manage-settings``) в токен попасть не могут.
@@ -30,10 +31,14 @@ def run_resolver(*args: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+OWNER = "free-autonomy-harness"
+
+
 def resolve(target: str, issue: str, immune: str = IMMUNE) -> subprocess.CompletedProcess[str]:
     return run_resolver(
         "--target-repo", target,
         "--issue-repo", issue,
+        "--owner", OWNER,
         "--immune-list", immune,
     )
 
@@ -44,12 +49,12 @@ class ResolveTokenReposTest(unittest.TestCase):
     def test_target_only_when_issue_repo_equals_target(self) -> None:
         result = resolve(TARGET, TARGET)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), TARGET)
+        self.assertEqual(result.stdout.strip(), "harness-sandbox")
 
     def test_target_and_issue_repos(self) -> None:
         result = resolve(TARGET, ISSUE)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), f"{TARGET},{ISSUE}")
+        self.assertEqual(result.stdout.strip(), "harness-sandbox,harness-core")
 
     def test_target_and_issue_are_deduplicated(self) -> None:
         result = resolve(TARGET, TARGET)
@@ -59,7 +64,39 @@ class ResolveTokenReposTest(unittest.TestCase):
     def test_dedup_is_case_insensitive(self) -> None:
         result = resolve(TARGET, TARGET.upper())
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), TARGET)
+        self.assertEqual(result.stdout.strip(), "harness-sandbox")
+
+    def test_output_is_bare_repository_names(self) -> None:
+        """Живой баг run 47694918907: owner/name ломал create-github-app-token.
+
+        Action с `owner:` сам подставляет owner и ожидает только имя;
+        `owner/name` превращался в `/repos/<owner>/<owner>%2F<name>/installation`
+        и все dispatch'и work/agent падали с 404 сразу после старта.
+        """
+        result = resolve(TARGET, ISSUE)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in result.stdout.strip().split(","):
+            self.assertNotIn("/", name, f"ожидается имя без owner, получено {name!r}")
+
+    def test_foreign_owner_rejected(self) -> None:
+        result = run_resolver(
+            "--target-repo", "other-org/harness-sandbox",
+            "--issue-repo", ISSUE,
+            "--owner", OWNER,
+            "--immune-list", IMMUNE,
+        )
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("owner", result.stderr.lower())
+
+    def test_owner_match_is_case_insensitive(self) -> None:
+        result = run_resolver(
+            "--target-repo", "Free-Autonomy-Harness/Harness-Sandbox",
+            "--issue-repo", ISSUE,
+            "--owner", OWNER,
+            "--immune-list", IMMUNE,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), "Harness-Sandbox,harness-core")
 
     # --- immune-репозитории ----------------------------------------------
 
