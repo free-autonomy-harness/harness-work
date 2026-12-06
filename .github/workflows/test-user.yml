@@ -122,22 +122,29 @@ jobs:
           TARGET_TOKEN: ${{ steps.target-token.outputs.token }}
           MANAGE_TOKEN: ${{ steps.manage-token.outputs.token }}
           DRY_RUN: ${{ github.event.inputs.dry_run }}
+          LIVE_URL: ${{ github.event.inputs.live_url }}
+          ISSUE_REPO_IN: ${{ github.event.inputs.issue_repo }}
+          ISSUE_NUMBER: ${{ github.event.inputs.issue }}
+          SPEC_REPO: ${{ github.event.inputs.spec_repo }}
+          TARGET_ALIAS: ${{ github.event.inputs.target_alias }}
+          MERGE_SPEC: ${{ github.event.inputs.merge_spec }}
+          DIARY_ISSUE: ${{ github.event.inputs.diary_issue }}
         run: |
-          ARGS=(--live-url "${{ github.event.inputs.live_url }}" \
-                --issue-repo "${{ github.event.inputs.issue_repo }}" \
-                --issue "${{ github.event.inputs.issue }}" \
+          ARGS=(--live-url "$LIVE_URL" \
+                --issue-repo "$ISSUE_REPO_IN" \
+                --issue "$ISSUE_NUMBER" \
                 --out-dir out)
-          if [ -n "${{ github.event.inputs.spec_repo }}" ]; then
-            ARGS+=(--spec-repo "${{ github.event.inputs.spec_repo }}")
+          if [ -n "$SPEC_REPO" ]; then
+            ARGS+=(--spec-repo "$SPEC_REPO")
           fi
-          if [ -n "${{ github.event.inputs.target_alias }}" ]; then
-            ARGS+=(--target-alias "${{ github.event.inputs.target_alias }}")
+          if [ -n "$TARGET_ALIAS" ]; then
+            ARGS+=(--target-alias "$TARGET_ALIAS")
           fi
-          if [ "${{ github.event.inputs.merge_spec }}" = "true" ]; then
+          if [ "$MERGE_SPEC" = "true" ]; then
             ARGS+=(--merge-spec)
           fi
-          if [ -n "${{ github.event.inputs.diary_issue }}" ]; then
-            ARGS+=(--diary-issue "${{ github.event.inputs.diary_issue }}")
+          if [ -n "$DIARY_ISSUE" ]; then
+            ARGS+=(--diary-issue "$DIARY_ISSUE")
           fi
           if [ "$DRY_RUN" = "true" ]; then
             ARGS+=(--dry-run)

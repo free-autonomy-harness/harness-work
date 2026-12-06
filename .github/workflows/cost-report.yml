@@ -82,18 +82,24 @@ jobs:
       - name: Attach cost report
         env:
           GH_TOKEN: ${{ steps.core-token.outputs.token }}
+        env:
+          ISSUE_REPO_IN: ${{ inputs.issue_repo }}
+          ISSUE: ${{ inputs.issue }}
+          RUN_ID: ${{ inputs.run_id }}
         run: |
           python scripts/attach_cost.py \
-            --issue-repo "${{ inputs.issue_repo }}" \
-            --issue "${{ inputs.issue }}" \
-            --run-id "${{ inputs.run_id }}" \
+            --issue-repo "$ISSUE_REPO_IN" \
+            --issue "$ISSUE" \
+            --run-id "$RUN_ID" \
             --work-repo "${{ github.repository }}" \
             --artifact-dir artifact
 
       - name: Append report to step summary
         if: always()
+        env:
+          RUN_ID: ${{ inputs.run_id }}
         run: |
           if [ -d artifact ]; then
-            echo "### usage-файлы прогона ${{ inputs.run_id }}" >> "$GITHUB_STEP_SUMMARY"
+            echo "### usage-файлы прогона $RUN_ID" >> "$GITHUB_STEP_SUMMARY"
             ls -1 artifact/usage*.json >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
           fi

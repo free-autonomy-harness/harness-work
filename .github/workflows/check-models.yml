@@ -34,6 +34,9 @@ jobs:
         run: |
           ALL='["kimi-k31-pro-nvidia","mistral-large-4-nvidia","glm-5.3-flash-nvidia","minimax-m3.1-flash-nvidia","nemotron-super-vl-nvidia"]'
           if [ -n "$ROUTE" ]; then
+            case "$ROUTE" in
+              *[!a-z0-9-]*) echo "bad route: $ROUTE" >&2; exit 1;;
+            esac
             echo "matrix=[\"$ROUTE\"]" >> "$GITHUB_OUTPUT"
           else
             echo "matrix=$ALL" >> "$GITHUB_OUTPUT"
@@ -70,24 +73,27 @@ jobs:
         env:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
+          SMOKE_MODE: ${{ inputs.mode }}
+          ROUTE: ${{ matrix.route }}
+          SMOKE_TIMEOUT: ${{ vars.HERMES_SMOKE_TIMEOUT_SECONDS || '300' }}
         run: |
           set +e
           # Живой endpoint + точный model ID, максимум 5 минут, как preflight в work/agent.
-          if [ "${{ inputs.mode }}" = "preflight" ]; then
-            python3 scripts/smoke_model.py --route "${{ matrix.route }}" \
+          if [ "$SMOKE_MODE" = "preflight" ]; then
+            python3 scripts/smoke_model.py --route "$ROUTE" \
               --preflight \
-              --timeout "${{ vars.HERMES_SMOKE_TIMEOUT_SECONDS || '300' }}" \
-              --json-out "result-${{ matrix.route }}.json"
+              --timeout "$SMOKE_TIMEOUT" \
+              --json-out "result-$ROUTE.json"
           else
             # Полный smoke через образ: проверяет реальный вызов Hermes,
             # захват транскрипта и откат на legacy-режим.
-            python3 scripts/smoke_model.py --route "${{ matrix.route }}" \
-              --timeout "${{ vars.HERMES_SMOKE_TIMEOUT_SECONDS || '300' }}" \
-              --json-out "result-${{ matrix.route }}.json"
+            python3 scripts/smoke_model.py --route "$ROUTE" \
+              --timeout "$SMOKE_TIMEOUT" \
+              --json-out "result-$ROUTE.json"
           fi
           rc=$?
           set -e
-          cat "result-${{ matrix.route }}.json"
+          cat "result-$ROUTE.json"
           exit $rc
       - name: Upload smoke result
         if: always()
