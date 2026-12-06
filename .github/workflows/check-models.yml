@@ -34,8 +34,13 @@ jobs:
         run: |
           ALL='["kimi-k31-pro-nvidia","mistral-large-4-nvidia","glm-5.3-flash-nvidia","minimax-m3.1-flash-nvidia","nemotron-super-vl-nvidia"]'
           if [ -n "$ROUTE" ]; then
-            case "$ROUTE" in
-              *[!a-z0-9-]*) echo "bad route: $ROUTE" >&2; exit 1;;
+            # Whitelist строго по списку, а не regex: канонические имена
+            # содержат точку (minimax-m3.1-flash-nvidia), и regex [a-z0-9-]
+            # отвергал их (живой run 47694259248). Подстановка в fromJSON
+            # безопасна: имя обязано совпасть с кавычками внутри ALL.
+            case "$ALL" in
+              *"\"$ROUTE\""*) ;;
+              *) echo "unknown route: $ROUTE" >&2; exit 1;;
             esac
             echo "matrix=[\"$ROUTE\"]" >> "$GITHUB_OUTPUT"
           else

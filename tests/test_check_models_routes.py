@@ -1,0 +1,105 @@
+"""Регрессия: `check-models` принимает канонические имена маршрутов.
+
+Живой баг (run 47694259248): валидация `route` была регуляркой
+``*[!a-z0-9-]*``, а каноническое имя ``minimax-m3.1-flash-nvidia`` содержит
+точку — dispatch с этой моделью падал ещё до preflight («bad route»).
+
+Тест исполняет реальный plan-скрипт workflow в bash: канонические имена из
+``scripts/model_chain.json`` обязаны приниматься, а неизвестное имя или
+попытка инъекции — отвергаться.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[1]
+WF = ROOT / ".github" / "workflows" / "check-models.yml"
+CHAIN = ROOT / "scripts" / "model_chain.json"
+
+
+def _plan_script() -> str:
+    doc = yaml.safe_load(WF.read_text(encoding="utf-8")) or {}
+    for step in (doc["jobs"]["plan"].get("steps") or []):
+        if step.get("id") == "plan":
+            return str(step["run"])
+    raise AssertionError("plan step not found")
+
+
+def _run(script: str, route: str) -> tuple[int, str, str]:
+    with tempfile.NamedTemporaryFile("r", suffix=".out", delete=False) as out:
+        out_path = out.name
+    try:
+        env = dict(os.environ)
+        env["ROUTE"] = route
+        env["GITHUB_OUTPUT"] = out_path
+        proc = subprocess.run(
+            ["bash", "-euo", "pipefail", "-c", script],
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return proc.returncode, Path(out_path).read_text(encoding="utf-8"), proc.stderr
+    finally:
+        os.unlink(out_path)
+
+
+class CheckModelsRoutesTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.script = _plan_script()
+        self.routes = [r["name"] for r in json.loads(CHAIN.read_text(encoding="utf-8"))]
+
+    def test_every_chain_route_is_accepted(self) -> None:
+        for route in self.routes:
+            with self.subTest(route=route):
+                code, output, err = _run(self.script, route)
+                self.assertEqual(code, 0, f"{route} отвергнут: {err.strip()}")
+                self.assertIn(f'matrix=["{route}"]', output)
+
+    def test_dotted_name_is_accepted(self) -> None:
+        """Именно живой баг: точка в `minimax-m3.1-flash-nvidia`."""
+        code, output, err = _run(self.script, "minimax-m3.1-flash-nvidia")
+        self.assertEqual(code, 0, err)
+        self.assertIn("minimax-m3.1-flash-nvidia", output)
+
+    def test_unknown_route_is_rejected(self) -> None:
+        for route in ("not-a-route", "minimax-m3.1", "kimi-k31-pro-nvidia "):
+            with self.subTest(route=route):
+                code, output, err = _run(self.script, route)
+                self.assertNotEqual(code, 0, f"неизвестный route принят: {route!r}")
+                self.assertIn("unknown route", err)
+                self.assertNotIn("matrix=", output)
+
+    def test_injection_attempt_is_rejected(self) -> None:
+        for route in ('x"]]', 'a"] }', '$(id)'):
+            with self.subTest(route=route):
+                code, output, err = _run(self.script, route)
+                self.assertNotEqual(code, 0, f"инъекция принята: {route!r}")
+                self.assertNotIn("matrix=", output)
+
+    def test_empty_route_expands_to_all(self) -> None:
+        code, output, err = _run(self.script, "")
+        self.assertEqual(code, 0, err)
+        for route in self.routes:
+            self.assertIn(route, output)
+
+    def test_whitelist_matches_chain(self) -> None:
+        """Добавили маршрут в цепочку — обязаны добавить в whitelist plan-шага."""
+        for route in self.routes:
+            self.assertIn(
+                f'"{route}"',
+                self.script,
+                f"маршрут {route} есть в model_chain.json, но не в whitelist "
+                "check-models — dispatch по нему упадёт",
+            )
+
+
+if __name__ == "__main__":
+    unittest.main()
