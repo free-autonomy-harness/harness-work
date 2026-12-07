@@ -160,6 +160,8 @@ class SummarizeTest(unittest.TestCase):
                 "input_tokens": 0,
                 "output_tokens": 0,
                 "estimated_cost_usd": 0.0,
+                "tokens_missing": False,
+                "cost_missing": False,
             })
             self.assertEqual(summary["meta"], {})
 
@@ -335,6 +337,40 @@ class CliTest(unittest.TestCase):
             # файл — тот же markdown, что и в stdout
             self.assertEqual(out_file.read_text(encoding="utf-8"), proc.stdout)
 
+
+    def test_missing_usage_is_not_rendered_as_zero(self) -> None:
+        """Провайдер не вернул usage → «н/д» и сноска, а не 0 (живой случай #25).
+
+        В прогоне fain#25 Kimi сделал 9 calls, GLM — 1, но оба usage-файла
+        пришли с null-токенами (transcript failed / обрыв). Отчёт печатал 0,
+        и выглядело, будто токены посчитались только у Nemotron.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            write_json(d / "usage-kimi.json", {"api_calls": 9, "model": "kimi"})
+            write_json(d / "usage-nemotron.json", {
+                "api_calls": 29, "input_tokens": 100, "output_tokens": 5,
+                "estimated_cost_usd": 0.0, "cost_status": "unknown",
+            })
+            md = cost_report.render_markdown(cost_report.summarize(d))
+            self.assertIn("| kimi | 9 | н/д | н/д |", md)
+            self.assertIn("| nemotron | 29 | 100 | 5 |", md)
+            self.assertIn("| **Итого** | **38** | **100*** | **5*** |", md)
+            self.assertIn("не вернула usage", md)
+            # стоимость без поля — «н/д», а не 0
+            self.assertIn("| kimi | 9 | н/д | н/д | н/д |", md)
+
+    def test_complete_usage_has_no_missing_footnote(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            write_json(d / "usage-a.json", {
+                "api_calls": 2, "input_tokens": 10, "output_tokens": 3,
+                "estimated_cost_usd": 0.5,
+            })
+            md = cost_report.render_markdown(cost_report.summarize(d))
+            self.assertNotIn("н/д", md)
+            self.assertNotIn("не вернула usage", md)
+            self.assertIn("| **Итого** | **2** | **10** | **3** |", md)
 
 if __name__ == "__main__":
     unittest.main()

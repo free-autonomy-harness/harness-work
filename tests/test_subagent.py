@@ -179,7 +179,7 @@ class SubagentStatsTest(unittest.TestCase):
             write_request(workspace, SubagentRequest.create("general", "Continue work"))
             seen: list[str] = []
 
-            def fake_call(prompt, system_prompt, timeout, model=None):
+            def fake_call(prompt, system_prompt, timeout, model=None, usage_cb=None):
                 seen.append(str(model))
                 if model == "first":
                     raise TimeoutError("stalled")
@@ -248,6 +248,47 @@ class SubagentStatsTest(unittest.TestCase):
             self.assertEqual(data["calls"], 1)
             self.assertEqual(data["by_type"], {"explore": 1})
             self.assertEqual(data["requests"][0]["status"], "completed")
+
+
+class SubagentUsageAccountingTest(unittest.TestCase):
+    """Сабагенты пишут usage-файлы: их вызовы/токены видны в cost-отчёте."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+        self.monitor = SubagentMonitor(
+            workspace=self.dir,
+            api_key="k",
+            models=["m/one", "m/two"],
+            stats_file=self.dir / "subagents.json",
+            usage_dir=self.dir,
+        )
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def test_usage_recorded_per_model_with_tokens(self) -> None:
+        self.monitor._record_usage("m/one", {"prompt_tokens": 100, "completion_tokens": 20})
+        self.monitor._record_usage("m/one", {"prompt_tokens": 1, "completion_tokens": 2})
+        self.monitor._record_usage("m/two", None)
+        row = json.loads((self.dir / "usage-subagent-m-one.json").read_text(encoding="utf-8"))
+        self.assertEqual(row["api_calls"], 2)
+        self.assertEqual(row["input_tokens"], 101)
+        self.assertEqual(row["output_tokens"], 22)
+        self.assertEqual(row["route"], "subagent:m/one")
+        # без usage — calls есть, токены 0, а cost_report покажет «н/д»
+        other = json.loads((self.dir / "usage-subagent-m-two.json").read_text(encoding="utf-8"))
+        self.assertEqual(other["api_calls"], 1)
+        self.assertEqual(other["input_tokens"], 0)
+
+    def test_call_passes_usage_to_callback(self) -> None:
+        payload = {"content": "ok", "usage": {"prompt_tokens": 5, "completion_tokens": 6}, "ok": True}
+        proc = mock.Mock(returncode=0, stdout=json.dumps(payload), stderr="")
+        seen = []
+        with mock.patch("subagent_monitor.subprocess.run", return_value=proc):
+            text = self.monitor._call_nvidia("p", "s", 30, model="m/one", usage_cb=seen.append)
+        self.assertEqual(text, "ok")
+        self.assertEqual(seen, [{"prompt_tokens": 5, "completion_tokens": 6}])
 
 
 if __name__ == "__main__":

@@ -64,6 +64,12 @@ def _pick(data: dict[str, Any], *keys: str) -> Any:
     return None
 
 
+def _opt_int(data: dict[str, Any], *keys: str) -> int | None:
+    """Число или None, если провайдер поле не прислал (важно не путать с 0)."""
+    value = _pick(data, *keys)
+    return None if value is None else _safe_int(value)
+
+
 def _route_from_name(name: str) -> str:
     """Маршрут из имени файла: usage-<route>.json → <route>, usage.json → ''."""
     stem = name[: -len(".json")] if name.endswith(".json") else name
@@ -89,13 +95,23 @@ def load_usage(path: Path) -> dict[str, Any]:
         return {}
     if not isinstance(data, dict):
         return {}
+    api_calls = _safe_int(_pick(data, "api_calls"))
+    input_tokens = _opt_int(data, "input_tokens", "prompt_tokens")
+    output_tokens = _opt_int(data, "output_tokens", "completion_tokens")
+    cost = _pick(data, "estimated_cost", "estimated_cost_usd")
     return {
         "route": str(data.get("route") or "").strip() or _route_from_name(path.name),
         "model": str(data.get("model") or "").strip(),
-        "api_calls": _safe_int(_pick(data, "api_calls")),
-        "input_tokens": _safe_int(_pick(data, "input_tokens", "prompt_tokens")),
-        "output_tokens": _safe_int(_pick(data, "output_tokens", "completion_tokens")),
-        "estimated_cost_usd": _safe_float(_pick(data, "estimated_cost", "estimated_cost_usd")),
+        "api_calls": api_calls,
+        "input_tokens": input_tokens or 0,
+        "output_tokens": output_tokens or 0,
+        # Провайдер может не прислать usage (стриминг, обрыв, transcript
+        # failed). Это не «0 токенов»: отчёт обязан показать «н/д», иначе
+        # выглядит, будто маршрут ничего не потратил.
+        "tokens_known": input_tokens is not None or output_tokens is not None,
+        "tokens_missing": api_calls > 0 and input_tokens is None and output_tokens is None,
+        "estimated_cost_usd": _safe_float(cost),
+        "cost_reported": cost is not None,
         # Стоимость может быть неизвестна (нет прайса у провайдера): тогда
         # показываем «неизвестно», а не правдоподобный ноль.
         "cost_status": str(data.get("cost_status") or "").strip().lower(),
@@ -134,7 +150,10 @@ def _empty_row(name: str) -> dict[str, Any]:
         "api_calls": 0,
         "input_tokens": 0,
         "output_tokens": 0,
+        "tokens_known": False,
+        "tokens_missing": False,
         "estimated_cost_usd": 0.0,
+        "cost_reported": False,
         "cost_status": "unknown",
         "failure": "",
     }
@@ -173,6 +192,8 @@ def summarize(directory: Path) -> dict[str, Any]:
         "input_tokens": 0,
         "output_tokens": 0,
         "estimated_cost_usd": 0.0,
+        "tokens_missing": False,
+        "cost_missing": False,
     }
     rows: list[dict[str, Any]] = []
     for path in paths:
@@ -183,6 +204,8 @@ def summarize(directory: Path) -> dict[str, Any]:
         totals["input_tokens"] += row["input_tokens"]
         totals["output_tokens"] += row["output_tokens"]
         totals["estimated_cost_usd"] += row["estimated_cost_usd"]
+        totals["tokens_missing"] = totals["tokens_missing"] or bool(row.get("tokens_missing"))
+        totals["cost_missing"] = totals["cost_missing"] or not bool(row.get("cost_reported"))
     return {"rows": rows, "totals": totals, "meta": _load_meta(directory)}
 
 
@@ -194,14 +217,17 @@ def _cell(value: Any) -> str:
     return text[:CELL_CHARS]
 
 
-def _fmt_cost(value: Any, status: str = "") -> str:
+def _fmt_cost(value: Any, status: str = "", *, reported: bool = True) -> str:
     """Стоимость без шума: 0 / 0.01 / 12.5 — до 4 знаков без хвостовых нулей.
 
     Если провайдер не дал прайс (`cost_status=unknown`), показываем
     «неизвестно»: правдоподобный ноль стоимости хуже честного неизвестного.
+    Если провайдер не прислал само поле стоимости — «н/д» (не 0).
     """
     if str(status or "").strip().lower() in {"unknown", "unavailable", "none"}:
         return "неизвестно"
+    if not reported or value is None:
+        return "н/д"
     cost = _safe_float(value)
     if cost == 0:
         return "0"
@@ -223,13 +249,18 @@ def render_markdown(summary: dict[str, Any], *, work_run_url: str = "") -> str:
         "| маршрут | calls | in tokens | out tokens | cost $ |",
         "|---|---:|---:|---:|---:|",
     ]
+    def tokens_cell(row: dict[str, Any], key: str) -> str:
+        if not row.get("tokens_known"):
+            return "н/д"
+        return str(_safe_int(row.get(key)))
+
     for row in rows:
         lines.append(
             f"| {_cell(row.get('route'))} "
             f"| {_safe_int(row.get('api_calls'))} "
-            f"| {_safe_int(row.get('input_tokens'))} "
-            f"| {_safe_int(row.get('output_tokens'))} "
-            f"| {_fmt_cost(row.get('estimated_cost_usd'), str(row.get('cost_status') or ''))} |"
+            f"| {tokens_cell(row, 'input_tokens')} "
+            f"| {tokens_cell(row, 'output_tokens')} "
+            f"| {_fmt_cost(row.get('estimated_cost_usd'), str(row.get('cost_status') or ''), reported=bool(row.get('cost_reported', True)))} |"
         )
     # Итоговая стоимость: если хотя бы у одного маршрута цена неизвестна,
     # итог тоже неизвестен (частичная сумма вводит в заблуждение).
@@ -237,14 +268,23 @@ def render_markdown(summary: dict[str, Any], *, work_run_url: str = "") -> str:
         str(row.get("cost_status") or "").strip().lower()
         in {"unknown", "unavailable", "none"}
         for row in rows
-    )
+    ) or bool(totals.get("cost_missing"))
+    tokens_missing = bool(totals.get("tokens_missing"))
+    in_total = _safe_int(totals.get("input_tokens"))
+    out_total = _safe_int(totals.get("output_tokens"))
     lines.append(
         f"| **Итого** "
         f"| **{_safe_int(totals.get('api_calls'))}** "
-        f"| **{_safe_int(totals.get('input_tokens'))}** "
-        f"| **{_safe_int(totals.get('output_tokens'))}** "
+        f"| **{in_total}{'*' if tokens_missing else ''}** "
+        f"| **{out_total}{'*' if tokens_missing else ''}** "
         f"| **{_fmt_cost(totals.get('estimated_cost_usd'), 'unknown' if unknown_total else '')}** |"
     )
+    if tokens_missing:
+        lines += [
+            "",
+            "\\* Часть маршрутов не вернула usage (обрыв/стриминг/transcript failed): "
+            "токены по ним — «н/д», calls учтены. Сумма — только по известным данным.",
+        ]
     if work_run_url:
         lines += ["", f"Прогон: {work_run_url}"]
     return "\n".join(lines) + "\n"

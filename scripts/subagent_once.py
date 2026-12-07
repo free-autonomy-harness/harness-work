@@ -31,7 +31,15 @@ def main() -> int:
         content = data["choices"][0]["message"]["content"]
         if not isinstance(content, str) or not content.strip():
             raise RuntimeError("empty model output")
-        print(json.dumps({"ok": True, "content": content}, ensure_ascii=False))
+        # usage нужен cost-отчёту: без него вызовы сабагентов вообще не
+        # попадали в стоимость прогона (живой дефект fain#25).
+        result: dict[str, object] = {"ok": True, "content": content}
+        usage = data.get("usage")
+        if isinstance(usage, dict):
+            result["usage"] = usage
+        if isinstance(payload.get("model"), str):
+            result["model"] = payload["model"]
+        print(json.dumps(result, ensure_ascii=False))
         return 0
     except urllib.error.HTTPError as exc:
         body = exc.read().decode("utf-8", "replace")[:1000]

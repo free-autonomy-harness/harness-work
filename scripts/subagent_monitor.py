@@ -56,6 +56,7 @@ class SubagentMonitor:
         poll_interval: float = 0.5,
         default_timeout: int | None = None,
         stats_file: Path | None = None,
+        usage_dir: Path | None = None,
         max_parallel: int = 4,
     ):
         self.workspace = workspace.resolve()
@@ -68,6 +69,11 @@ class SubagentMonitor:
         self.poll_interval = poll_interval
         self.default_timeout = default_timeout
         self.stats_file = stats_file
+        # Сабагенты ходят в NVIDIA напрямую и не оставляют usage-файлов
+        # основного chain. Пишем отдельный usage-subagent-<model>.json, чтобы
+        # cost-отчёт видел их вызовы и токены.
+        self.usage_dir = usage_dir
+        self.usage: dict[str, dict[str, Any]] = {}
         self.max_parallel = max(1, int(max_parallel))
         self.running = False
         self._lock = threading.Lock()
@@ -86,7 +92,47 @@ class SubagentMonitor:
             except OSError as exc:
                 print(f"[subagent-monitor] cannot write stats: {exc}", file=sys.stderr)
 
-    def _call_nvidia(self, prompt: str, system_prompt: str, timeout: int, model: str | None = None) -> str:
+    def _usage_slug(self, model: str) -> str:
+        return "".join(ch if ch.isalnum() or ch in "-." else "-" for ch in model).strip("-") or "unknown"
+
+    def _record_usage(self, model: str, usage: dict[str, Any] | None) -> None:
+        """Учесть попытку сабагента: calls всегда, токены — когда API их прислал."""
+        with self._lock:
+            row = self.usage.setdefault(
+                model,
+                {"api_calls": 0, "input_tokens": 0, "output_tokens": 0, "tokens_known": False},
+            )
+            row["api_calls"] += 1
+            if isinstance(usage, dict):
+                inp = usage.get("prompt_tokens", usage.get("input_tokens"))
+                out = usage.get("completion_tokens", usage.get("output_tokens"))
+                if inp is not None or out is not None:
+                    row["tokens_known"] = True
+                    if inp is not None:
+                        row["input_tokens"] += int(inp)
+                    if out is not None:
+                        row["output_tokens"] += int(out)
+            if self.usage_dir is not None:
+                try:
+                    self.usage_dir.mkdir(parents=True, exist_ok=True)
+                    path = self.usage_dir / f"usage-subagent-{self._usage_slug(model)}.json"
+                    body = {
+                        "route": f"subagent:{model}",
+                        "model": model,
+                        "api_calls": row["api_calls"],
+                        "input_tokens": row["input_tokens"],
+                        "output_tokens": row["output_tokens"],
+                        "estimated_cost_usd": None,
+                        "cost_status": "unknown",
+                    }
+                    tmp = path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(body, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+                    os.replace(tmp, path)
+                except OSError as exc:
+                    print(f"[subagent-monitor] cannot write usage: {exc}", file=sys.stderr)
+
+    def _call_nvidia(self, prompt: str, system_prompt: str, timeout: int, model: str | None = None,
+                     usage_cb: Any = None) -> str:
         remaining = max(1, int(timeout))
         payload = {
             "model": model or self.model,
@@ -118,6 +164,8 @@ class SubagentMonitor:
             raise RuntimeError(f"invalid subagent response: {proc.stdout[-300:]} {proc.stderr[-300:]}") from exc
         if proc.returncode != 0 or not data.get("ok"):
             raise RuntimeError(str(data.get("error") or "subagent call failed")[:1000])
+        if usage_cb is not None:
+            usage_cb(data.get("usage") if isinstance(data.get("usage"), dict) else None)
         return str(data["content"])
 
     def _deadline(self, request: SubagentRequest) -> float:
@@ -153,13 +201,19 @@ class SubagentMonitor:
                     )
                 try:
                     timeout = 86400 if remaining == float("inf") else max(1, int(remaining))
-                    result = self._call_nvidia(user_prompt, system_prompts[request.type], timeout, model=model)
+                    result = self._call_nvidia(
+                        user_prompt, system_prompts[request.type], timeout, model=model,
+                        usage_cb=lambda usage, m=model: self._record_usage(m, usage),
+                    )
                     self.last_model = model
                     return SubagentResponse(
                         id=request.id, status="completed", route_id=request.route_id,
                         result=result[:50000],
                     )
                 except (subprocess.TimeoutExpired, urllib.error.HTTPError, RuntimeError, OSError) as exc:
+                    # Неудачная попытка тоже расходует лимиты: calls учтён,
+                    # токены — «н/д», если API не ответил usage.
+                    self._record_usage(model, None)
                     errors.append(f"{model} attempt {attempt}: {type(exc).__name__}: {exc}"[:500])
                     if attempt < 3 and deadline - time.time() > 2:
                         time.sleep(min(2 ** (attempt - 1), max(0.0, deadline - time.time())))
@@ -242,6 +296,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--timeout", type=int, default=0, help="optional cap; 0 = route deadline")
     parser.add_argument("--max-parallel", type=int, default=int(os.environ.get("HARNESS_SUBAGENT_MAX_PARALLEL", "4")))
     parser.add_argument("--stats-file", default="")
+    parser.add_argument("--usage-dir", default="", help="куда писать usage-subagent-<model>.json для cost-отчёта")
     args = parser.parse_args(argv)
     workspace = Path(args.workspace).resolve()
     if not workspace.exists():
@@ -264,6 +319,7 @@ def main(argv: list[str] | None = None) -> int:
         poll_interval=args.poll_interval,
         default_timeout=args.timeout or None,
         stats_file=Path(args.stats_file).resolve() if args.stats_file else None,
+        usage_dir=Path(args.usage_dir).resolve() if args.usage_dir else None,
         max_parallel=args.max_parallel,
     )
     try:

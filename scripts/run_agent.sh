@@ -32,7 +32,8 @@ if [[ -n "${NVIDIA_API_KEY:-}" ]]; then
         "${MONITOR_CHAIN_ARGS[@]}" \
         --poll-interval 0.5 \
         --max-parallel "${HARNESS_SUBAGENT_MAX_PARALLEL:-4}" \
-        --stats-file "${OUT}/subagents.json" &
+        --stats-file "${OUT}/subagents.json" \
+        --usage-dir "${OUT}" &
     MONITOR_PID=$!
     echo "[run_agent] Subagent monitor started (PID: ${MONITOR_PID})"
 else
