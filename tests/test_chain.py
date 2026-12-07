@@ -32,24 +32,27 @@ class ChainTest(unittest.TestCase):
     def test_repository_chain_is_valid(self) -> None:
         chain = json.loads((SCRIPTS / "model_chain.json").read_text(encoding="utf-8"))
         run_chain.validate_chain(chain)
-        self.assertEqual(len(chain), 5)
+        self.assertEqual(len(chain), 6)
         nvidia_routes = [r for r in chain if r["provider"] == "nvidia"]
-        self.assertEqual(len(nvidia_routes), 5)
+        self.assertEqual(len(nvidia_routes), 6)
         self.assertEqual({r["key_env"] for r in chain}, {"NVIDIA_API_KEY"})
-        # Порядок прогона и user-selected timeouts.
+        # Порядок прогона и user-selected timeouts. Chain v2 (решение
+        # владельца 2026-12-07): по убыванию способностей в кодинге,
+        # Inkling 2 Small между MiniMax и Mistral.
         self.assertEqual(
             [r["model"] for r in chain],
             [
                 run_chain.NVIDIA_KIMI_K31_PRO,
-                run_chain.NVIDIA_MISTRAL_LARGE_4,
                 run_chain.NVIDIA_GLM53_FLASH,
                 run_chain.NVIDIA_MINIMAX_M31_FLASH,
+                run_chain.NVIDIA_INKLING_2_SMALL,
+                run_chain.NVIDIA_MISTRAL_LARGE_4,
                 run_chain.NVIDIA_SUPER_VL,
             ],
         )
         self.assertEqual(
             [r["timeout_seconds"] for r in chain],
-            [3900, 3900, 3900, 3900, 3900],
+            [3300, 3300, 3300, 3300, 3300, 3300],
         )
 
     def test_route_budgets_fit_into_job_timeout(self) -> None:
@@ -300,9 +303,10 @@ class ChainTest(unittest.TestCase):
         self.assertIn(run_chain.NVIDIA_MISTRAL_LARGE_4, allowed)
         self.assertIn(run_chain.NVIDIA_GLM53_FLASH, allowed)
         self.assertIn(run_chain.NVIDIA_MINIMAX_M31_FLASH, allowed)
+        self.assertIn(run_chain.NVIDIA_INKLING_2_SMALL, allowed)
         self.assertIn(run_chain.NVIDIA_SUPER_VL, allowed)
         self.assertNotIn("nvidia/nemotron-3-ultra-550b-a55b", allowed)
-        self.assertEqual(len(allowed), 5)
+        self.assertEqual(len(allowed), 6)
 
     def test_nvidia_disallowed_model_rejected(self) -> None:
         chain = [

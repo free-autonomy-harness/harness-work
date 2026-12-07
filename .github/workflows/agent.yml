@@ -191,7 +191,7 @@ jobs:
           # загрузку артефакта и уборку. Цепочка останавливается МЯГКО на
           # этом бюджете: если дать job'у умереть по timeout-minutes, шаг
           # Upload harness artifact не выполнится и вся работа пропадёт.
-          HARNESS_CHAIN_BUDGET_SECONDS: "20400"
+          HARNESS_CHAIN_BUDGET_SECONDS: "19800"
           DISABLED_ROUTES: ${{ vars.HERMES_DISABLED_ROUTES || '' }}
           # Пусто = тот же пятиступенчатый chain, что и у основного агента.
           # Переменная нужна только для аварийного single-model override.

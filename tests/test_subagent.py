@@ -157,9 +157,10 @@ class SubagentStatsTest(unittest.TestCase):
             load_chain_models(),
             [
                 "moonshotai/kimi-k3.1-pro",
-                "mistralai/mistral-large-4-1t-a52b",
                 "z-ai/glm-5.3-flash",
                 "minimaxai/minimax-m3.1-flash",
+                "thinkingmachines/inkling-2-small",
+                "mistralai/mistral-large-4-1t-a52b",
                 "nvidia/nemotron-3.5-super-vl-120b-a12b",
             ],
         )

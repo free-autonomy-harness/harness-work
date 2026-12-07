@@ -4,7 +4,7 @@
     "provider": "nvidia",
     "model": "moonshotai/kimi-k3.1-pro",
     "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 3900,
+    "timeout_seconds": 3300,
     "preflight_params": {
       "max_tokens": 16384,
       "seed": 0,
@@ -12,26 +12,11 @@
     }
   },
   {
-    "name": "mistral-large-4-nvidia",
-    "provider": "nvidia",
-    "model": "mistralai/mistral-large-4-1t-a52b",
-    "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 3900,
-    "preflight_params": {
-      "max_tokens": 4096,
-      "temperature": 0.5,
-      "top_p": 1,
-      "frequency_penalty": 0,
-      "presence_penalty": 0,
-      "reasoning_effort": "high"
-    }
-  },
-  {
     "name": "glm-5.3-flash-nvidia",
     "provider": "nvidia",
     "model": "z-ai/glm-5.3-flash",
     "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 3900,
+    "timeout_seconds": 3300,
     "preflight_params": {
       "max_tokens": 1024,
       "temperature": 0.5,
@@ -46,7 +31,7 @@
     "provider": "nvidia",
     "model": "minimaxai/minimax-m3.1-flash",
     "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 3900,
+    "timeout_seconds": 3300,
     "preflight_params": {
       "max_tokens": 16384,
       "seed": 0,
@@ -55,11 +40,39 @@
     }
   },
   {
+    "name": "inkling-2-small-nvidia",
+    "provider": "nvidia",
+    "model": "thinkingmachines/inkling-2-small",
+    "key_env": "NVIDIA_API_KEY",
+    "timeout_seconds": 3300,
+    "preflight_params": {
+      "max_tokens": 16384,
+      "seed": 0,
+      "temperature": 1,
+      "top_p": 0.95
+    }
+  },
+  {
+    "name": "mistral-large-4-nvidia",
+    "provider": "nvidia",
+    "model": "mistralai/mistral-large-4-1t-a52b",
+    "key_env": "NVIDIA_API_KEY",
+    "timeout_seconds": 3300,
+    "preflight_params": {
+      "max_tokens": 4096,
+      "temperature": 0.5,
+      "top_p": 1,
+      "frequency_penalty": 0,
+      "presence_penalty": 0,
+      "reasoning_effort": "high"
+    }
+  },
+  {
     "name": "nemotron-super-vl-nvidia",
     "provider": "nvidia",
     "model": "nvidia/nemotron-3.5-super-vl-120b-a12b",
     "key_env": "NVIDIA_API_KEY",
-    "timeout_seconds": 3900,
+    "timeout_seconds": 3300,
     "preflight_params": {
       "temperature": 1,
       "top_p": 0.95

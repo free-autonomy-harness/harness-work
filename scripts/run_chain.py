@@ -43,6 +43,7 @@ NVIDIA_KIMI_K31_PRO = "moonshotai/kimi-k3.1-pro"
 NVIDIA_MISTRAL_LARGE_4 = "mistralai/mistral-large-4-1t-a52b"
 NVIDIA_GLM53_FLASH = "z-ai/glm-5.3-flash"
 NVIDIA_MINIMAX_M31_FLASH = "minimaxai/minimax-m3.1-flash"
+NVIDIA_INKLING_2_SMALL = "thinkingmachines/inkling-2-small"
 NVIDIA_SUPER_VL = "nvidia/nemotron-3.5-super-vl-120b-a12b"
 PREFLIGHT_TIMEOUT_SECONDS = 300
 PREFLIGHT_PROMPT = "What is 2 + 2? Reply with only the number."
@@ -87,6 +88,7 @@ ALLOWED_NVIDIA_MODELS = {
     NVIDIA_MISTRAL_LARGE_4,
     NVIDIA_GLM53_FLASH,
     NVIDIA_MINIMAX_M31_FLASH,
+    NVIDIA_INKLING_2_SMALL,
     NVIDIA_SUPER_VL,
 }
 
