@@ -337,9 +337,30 @@ def update_progress(
         print(f"[progress] cannot update issue: {exc}", file=sys.stderr)
 
 
+def kick_core_dispatch() -> None:
+    """Пнуть `core / dispatch`: очередь самоподдерживающаяся, без ожидания cron.
+
+    Вызывается после обработки agent-run (и успеха, и fatal): publish уже
+    dispatched (или publish невозможен) — следующую задачу надо взять
+    немедленно. Живой факт 2026-12-07: schedule у GitHub откладывается на
+    часы, и fain#25 ждал очередь >1 часа. Fail-soft: ошибка dispatch не
+    меняет результат notify (очередь подхватят cron/events).
+    """
+    token = os.environ.get("GH_TOKEN", "").strip()
+    core_repo = os.environ.get("CORE_REPO", "").strip()
+    if not token or not core_repo:
+        return
+    try:
+        ref = (api("GET", f"/repos/{core_repo}", token) or {}).get("default_branch", "main")
+        api("POST", f"/repos/{core_repo}/actions/workflows/dispatch.yml/dispatches", token, {"ref": ref})
+        print("[notify] core / dispatch kicked (next queue task)")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[notify] cannot kick dispatch (очередь подхватит cron/events): {exc}", file=sys.stderr)
+
+
 def main() -> int:
     try:
-        return _main()
+        result = _main()
     except Exception as exc:  # noqa: BLE001
         # Never crash notify: update progress to failed and return 0 so
         # the workflow shows green and core/publish can still be triggered manually.
@@ -379,7 +400,11 @@ def main() -> int:
                     )
         except Exception:
             pass
-        return 0
+        result = 0
+    # Самоподдерживающаяся очередь: следующий агент стартует сразу после
+    # notify, а не по ненадёжному cron (см. kick_core_dispatch).
+    kick_core_dispatch()
+    return result
 
 
 def _main() -> int:
