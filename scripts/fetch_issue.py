@@ -12,6 +12,7 @@ import urllib.request
 from pathlib import Path
 
 import structured_memory
+from issue_summary import strip_run_summary
 
 
 TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -261,11 +262,26 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     issue = api_get(f"/repos/{args.repo}/issues/{args.issue}", token)
+    raw_body = str(issue.get("body") or "")
+    # Сводка прошлого прогона (блок между harness-summary маркерами, который
+    # core дописывает в тело issue) — это состояние прогона, а не постановка
+    # задачи: в `## Task` prompt'а она попадать не должна (живой факт 2026-12:
+    # issues 18-23 harness-core). Незакрытый блок (обрыв прогона) вырезаем
+    # вместе с хвостом.
+    task_body = strip_run_summary(raw_body)
+    if not task_body.strip():
+        print(
+            f"error: issue {args.repo}#{args.issue}: тело пусто после вырезания "
+            "run-сводки (harness-summary) — постановка задачи отсутствует; "
+            "проверьте тело issue в GitHub",
+            file=sys.stderr,
+        )
+        return 1
     memory_section, memory_report = memory_context(
         target=args.target,
         issue=args.issue,
         title=str(issue.get("title") or ""),
-        body=str(issue.get("body") or ""),
+        body=task_body,
     )
     # GET /user недоступен installation token GitHub App (403).
     bot_login = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or "free-autonomy-harness-bot[bot]"
@@ -291,7 +307,7 @@ def main(argv: list[str] | None = None) -> int:
                 else "(нет предыдущего состояния — это первый прогон)"
             ),
             "TITLE": issue.get("title", ""),
-            "BODY": issue.get("body") or "",
+            "BODY": task_body,
             "KNOWN_MODELS": known_models(),
             "VERIFY_CHECKS": verify_checks(args.verify_json),
             "MEMORY_SECTION": memory_section,
@@ -303,12 +319,15 @@ def main(argv: list[str] | None = None) -> int:
     (out_dir / "memory.json").write_text(
         json.dumps(memory_report, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
     )
+    # В issue.json — сырое тело (снимок для meta.json:issue_body): core
+    # (ab_report) при сверке пар вырезает run-сводку сам, поэтому отдавать
+    # ему уже очищенное тело нельзя.
     (out_dir / "issue.json").write_text(
         json.dumps(
             {
                 "number": issue.get("number"),
                 "title": issue.get("title"),
-                "body": issue.get("body"),
+                "body": raw_body,
                 "labels": [x["name"] for x in issue.get("labels", [])],
             },
             indent=2,

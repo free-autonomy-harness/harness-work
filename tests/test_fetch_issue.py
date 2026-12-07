@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -12,6 +14,7 @@ SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
 sys.path.insert(0, str(SCRIPTS))
 
 import fetch_issue  # noqa: E402
+from issue_summary import SUMMARY_END, SUMMARY_START  # noqa: E402
 
 
 class FetchIssueTest(unittest.TestCase):
@@ -180,6 +183,109 @@ class FetchIssueTest(unittest.TestCase):
         self.assertEqual(
             calls, ["/repos/org/harness-core/issues/3/comments?per_page=100&page=1"]
         )
+
+
+def summary_block(inner: str = "## Harness: текущее состояние\n- Продолжение: **3**") -> str:
+    return f"{SUMMARY_START}\n{inner}\n{SUMMARY_END}"
+
+
+class FetchIssueSummaryBlockTest(unittest.TestCase):
+    """Сводка прошлого прогона (harness-summary в теле issue) не попадает
+    в `## Task` prompt'а: это состояние прогона, а не постановка задачи."""
+
+    def run_main(self, body: str, tmp: Path) -> tuple[int, str, Path]:
+        template = tmp / "prompt.md"
+        template.write_text("TITLE={{TITLE}}\nBODY={{BODY}}\n", encoding="utf-8")
+        out_dir = tmp / "out"
+        issue = {"number": 7, "title": "Задача", "body": body, "labels": []}
+
+        def fake_get(path: str, token: str) -> dict:
+            if path.endswith("/issues/7"):
+                return issue
+            if path.endswith("/comments?per_page=100&page=1"):
+                return []
+            return {}
+
+        env = {
+            "GH_TOKEN": "t",
+            "HARNESS_MEMORY_ENABLED": "false",
+            "HARNESS_MEMORY_SHADOW": "false",
+            "HARNESS_MEMORY_PLAYBOOK": "false",
+            "HARNESS_BOT_LOGIN": "free-autonomy-harness-bot[bot]",
+        }
+        stderr = io.StringIO()
+        with mock.patch.dict(os.environ, env, clear=False), mock.patch.object(
+            fetch_issue, "api_get", fake_get
+        ), contextlib.redirect_stderr(stderr):
+            code = fetch_issue.main(
+                [
+                    "--repo", "org/harness-core",
+                    "--issue", "7",
+                    "--target", "sandbox",
+                    "--base-sha", "abc",
+                    "--template", str(template),
+                    "--out-dir", str(out_dir),
+                ]
+            )
+        return code, stderr.getvalue(), out_dir
+
+    def test_prompt_excludes_closed_summary_block(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, out_dir = self.run_main(
+                "Сделай X.\n\n" + summary_block("- Следующий шаг: продолжить"),
+                Path(tmp),
+            )
+            self.assertEqual(code, 0)
+            prompt = (out_dir / "prompt.txt").read_text(encoding="utf-8")
+            self.assertIn("Сделай X.", prompt)
+            self.assertNotIn("harness-summary", prompt)
+            self.assertNotIn("Продолжение", prompt)
+            self.assertNotIn("Следующий шаг", prompt)
+            # issue.json — сырое тело: core (ab_report) вырезает сводку сам.
+            issue_json = json.loads((out_dir / "issue.json").read_text(encoding="utf-8"))
+            self.assertIn(SUMMARY_START, issue_json["body"])
+
+    def test_prompt_excludes_unclosed_summary_block(self) -> None:
+        body = "Сделай X.\n\n" + SUMMARY_START + "\n- Продолжение: **4**\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            code, _, out_dir = self.run_main(body, Path(tmp))
+            self.assertEqual(code, 0)
+            prompt = (out_dir / "prompt.txt").read_text(encoding="utf-8")
+            self.assertIn("Сделай X.", prompt)
+            self.assertNotIn("Продолжение", prompt)
+
+    def test_body_only_summary_fails_loud(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            code, err, out_dir = self.run_main(
+                summary_block() + "\n", Path(tmp)
+            )
+            self.assertEqual(code, 1)
+            self.assertIn("harness-summary", err)
+            self.assertIn("org/harness-core#7", err)
+            self.assertFalse((out_dir / "prompt.txt").exists())
+
+    def test_memory_retrieval_gets_clean_body(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch.object(fetch_issue, "memory_context") as memory:
+                memory.return_value = ("", {"enabled": False})
+                code, _, _ = self.run_main(
+                    "Сделай X.\n\n" + summary_block(), Path(tmp)
+                )
+            self.assertEqual(code, 0)
+            self.assertEqual(memory.call_args.kwargs["body"], "Сделай X.")
+
+    def test_double_run_is_stable(self) -> None:
+        """Идемпотентность: два прогона на одном теле дают один prompt."""
+        body = "Сделай X.\n\n" + summary_block()
+        with tempfile.TemporaryDirectory() as tmp:
+            first = self.run_main(body, Path(tmp))
+            second = self.run_main(body, Path(tmp))
+            self.assertEqual(first[0], 0)
+            self.assertEqual(second[0], 0)
+            self.assertEqual(
+                (first[2] / "prompt.txt").read_bytes(),
+                (second[2] / "prompt.txt").read_bytes(),
+            )
 
 
 if __name__ == "__main__":

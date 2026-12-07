@@ -81,8 +81,10 @@ jobs:
 
       - name: Attach cost report
         env:
+          # Один блок env: дубликат ключа PyYAML съедает молча, а GitHub
+          # отвергает workflow целиком (startup_failure на каждом push —
+          # тот же класс живого бага, что и в core/publish до b0a349b).
           GH_TOKEN: ${{ steps.core-token.outputs.token }}
-        env:
           ISSUE_REPO_IN: ${{ inputs.issue_repo }}
           ISSUE: ${{ inputs.issue }}
           RUN_ID: ${{ inputs.run_id }}

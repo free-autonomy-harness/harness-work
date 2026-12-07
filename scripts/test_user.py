@@ -27,6 +27,8 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from issue_summary import strip_run_summary
+
 NVIDIA_URL = "https://integrate.api.nvidia.com/v1/chat/completions"
 DEFAULT_MODEL = os.environ.get(
     "HARNESS_TEST_USER_MODEL", "nvidia/nemotron-3.5-super-vl-120b-a12b"
@@ -540,7 +542,9 @@ def render_spec(issue: dict[str, Any], *, verdict: dict[str, Any] | None = None)
         "",
         f"## Изначальное требование ({issue.get('title', '').strip()})",
         "",
-        (issue.get("body") or "").strip()[:20000],
+        # Требования — это постановка задачи: run-сводка харнеса
+        # (harness-summary в теле ишью) в SPEC не переносится.
+        strip_run_summary(str(issue.get("body") or ""))[:20000],
     ]
     if good:
         lines += ["", "## Подтверждённо работает (на момент done)", "", good]
@@ -906,7 +910,10 @@ def requirements_source(
         if spec:
             return spec, f"SPEC.md из {spec_repo}@{spec_ref} (надзор после done)"
     issue_data = gh.get_issue(issue_repo, issue)
-    text = f"# {issue_data.get('title')}\n\n{issue_data.get('body') or ''}"
+    # Пока ишью открыто, харнес дописывает в тело run-сводку: ревьюеру она
+    # нужна не больше, чем агенту, — ревьюим постановку задачи, а не состояние
+    # прогона.
+    text = f"# {issue_data.get('title')}\n\n{strip_run_summary(str(issue_data.get('body') or ''))}"
     return text, f"issue {issue_repo}#{issue}"
 
 
