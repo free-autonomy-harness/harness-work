@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-03.b55dd098",
+  "version": "2026-12-08.ae6e5d86",
   "lessons": [
     {
       "id": "pages-source-only-deploy",
@@ -37,6 +37,46 @@
         "successes": 1,
         "failures": 0
       },
+      "status": "published"
+    },
+    {
+      "id": "static-site-instead-of-worker",
+      "target": "fain",
+      "task_type": "frontend-deploy",
+      "language": "javascript",
+      "symptom": "Сайт ленты новостей зависит от Cloudflare Worker: без VPN/внешнего рантайма лента не открывается и не обновляется",
+      "cause": "Данные ленты запрашивались напрямую из workers.dev в браузере; статического снимка в репозитории не было",
+      "action": "Держать данные ленты в data/news.json в репозитории и читать её статически; обновление — скриптом update_news.mjs через PR; Pages публикует собранный сайт, а не исходники",
+      "verify_evidence": "work/agent run 47855353663 → publish 47895214928 → PR harness-fain#1 merge f19dcb4502 → Pages deploy success; живой URL отдаёт 200, data/news.json валиден, js/main.js читает ./data/news.json, ссылок workers.dev нет",
+      "source_run": "run-47855353663",
+      "source_issue": 25,
+      "created_at": "2026-12-08T09:00:00Z",
+      "ttl_days": 180,
+      "outcomes": {
+        "successes": 1,
+        "failures": 0
+      },
+      "evidence_contrast": "До: js/main.js ссылался на workers.dev — сайт зависел от внешнего рантайма; после: живая страница отвечает 200, лента читается из ./data/news.json без внешних зависимостей",
+      "status": "published"
+    },
+    {
+      "id": "spec-snapshot-branch-reset",
+      "target": "sandbox",
+      "task_type": "harness-reliability",
+      "language": "python",
+      "symptom": "SPEC PR конфликтует с main (mergeable_state=dirty), снимок требований не доезжает в проект",
+      "cause": "Ветка снимка harness/spec-N копила коммиты поверх старого base, а main получал каждый снимок отдельным squash-merge — трёхсторонний конфликт",
+      "action": "Перед записью SPEC.md пересобирать ветку harness/spec-N от актуального base (force-update ref), чтобы PR был одно-коммитным; комментарий о merge писать по факту, а не по запросу",
+      "verify_evidence": "Живой случай harness-sandbox#15 (2026-12-05): PR закрыт без merge, снимок потерян. После фикса — регрессии work/tests/test_test_user.py (reset до base + 403 fail-soft), work 282 теста OK",
+      "source_run": "run-48042024275",
+      "source_issue": 13,
+      "created_at": "2026-12-08T09:05:00Z",
+      "ttl_days": 180,
+      "outcomes": {
+        "successes": 1,
+        "failures": 0
+      },
+      "evidence_contrast": "До: harness-sandbox#15 — mergeable_state=dirty, снимок потерян, комментарий врал про надзор от SPEC; после: ветка пересобирается от base, PR одно-коммитный, комментарий зависит от факта merge",
       "status": "published"
     }
   ]
