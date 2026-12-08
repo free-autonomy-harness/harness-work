@@ -16,6 +16,11 @@ name: work / lessons-extract
 on:
   workflow_dispatch:
     inputs:
+      lesson_model:
+        description: "модель извлечения (по умолчанию minimax; при 429 — glm/mistral)"
+        required: false
+        type: string
+        default: ""
       run_id:
         description: "id прогона work/agent (успешный, с verify-доказательствами)"
         required: true
@@ -91,7 +96,7 @@ jobs:
           NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
           RUN_ID: ${{ inputs.run_id }}
           WORK_REPO: ${{ github.repository }}
-          LESSON_MODEL: ${{ vars.LESSON_MODEL }}
+          LESSON_MODEL: ${{ github.event.inputs.lesson_model || vars.LESSON_MODEL }}
         run: |
           if [ -z "$RUN_ID" ]; then
             echo "run_id is required" >&2; exit 1
