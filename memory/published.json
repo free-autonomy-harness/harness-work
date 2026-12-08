@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-03.b55dd098",
+  "version": "2026-12-08.6d650cd2",
   "lessons": [
     {
       "id": "pages-source-only-deploy",
@@ -32,6 +32,46 @@
       "source_run": "run-46933134418",
       "source_issue": 13,
       "created_at": "2026-12-03T09:05:00Z",
+      "ttl_days": 180,
+      "outcomes": {
+        "successes": 1,
+        "failures": 0
+      },
+      "status": "published"
+    },
+    {
+      "id": "worker-to-static-json-feed-migration",
+      "target": "fain",
+      "task_type": "frontend-feed-migration",
+      "language": "javascript",
+      "symptom": "Лента новостей фронтенда зависела от внешнего Cloudflare Worker: у статического сайта не было локального источника данных, а при пустом или недоступном ответе нельзя было корректно показать статус «нет свежих новостей» без спиннера и ложного «все новости прочитано».",
+      "cause": "Данные ленты генерировались внешним воркером, в репозитории не было сид-JSON и скрипта обновления, поэтому клиент не мог работать автономно.",
+      "action": "Перевести загрузку ленты на локальный data/news.json с сид-данными; добавить Node-скрипт обновления RSS/Atom без npm-зависимостей (дедупликация по канонической ссылке, merge со старым JSON, TTL 30 дней, сортировка по publishedAt, падение одного источника не валит обновление); покрыть парсер и слияние тестами; добавить скрипты typecheck/test/build и сборку dist.",
+      "verify_evidence": "Проверки no-cloudflare-worker-dependency и news-json-valid — ok; npm test 14/14, typecheck и build зелёные; в клиентском JS/HTML нет упоминаний воркера, клиентских секретов нет.",
+      "evidence_contrast": "ДО: клиент обращался к внешнему Worker, локальных данных, скрипта обновления и тестов не было. ПОСЛЕ: лента читается из ./data/news.json, воркер не используется, все шесть verify-проверок зелёные.",
+      "source_run": "run-47855353663",
+      "source_issue": 25,
+      "created_at": "2026-12-07T15:32:49+00:00",
+      "ttl_days": 180,
+      "outcomes": {
+        "successes": 1,
+        "failures": 0
+      },
+      "status": "published"
+    },
+    {
+      "id": "route-fallback-after-provider-failures",
+      "target": "fain",
+      "task_type": "model-route-fallback",
+      "language": "unknown",
+      "symptom": "Четыре модельных маршрута подряд не довели задачу до конца: kimi — HTTP 429 (exit 2), mistral и minimax — отсутствие прогресса 1200 с с kill контейнера (exit 137), glm-5.3-flash — провайдер не отвечал 5 попыток подряд (exit 2).",
+      "cause": "Ограничения провайдеров: rate-limit, зависание вызова без прогресса сверх idle-лимита и неотвечающий провайдер; префлайт при этом проходил, а рабочий вызов срывался.",
+      "action": "Использовать каскад префлайт плюс route с перебором маршрутов; после четырёх отказов переключиться на резервный маршрут nemotron-super-vl-nvidia, который завершил задачу успешно.",
+      "verify_evidence": "Маршрут nemotron-super-vl-nvidia завершился с exit 0 за 463.44 с; итог прогона success, все шесть verify-проверок ok.",
+      "evidence_contrast": "ДО: четыре подряд неудачных route-попытки (429, два idle-kill по 1200 с, провайдер без ответа), прогресса нет. ПОСЛЕ: nemotron-маршрут exit 0 примерно за 463 с, статус прогона success.",
+      "source_run": "run-47855353663",
+      "source_issue": 25,
+      "created_at": "2026-12-07T15:32:49+00:00",
       "ttl_days": 180,
       "outcomes": {
         "successes": 1,
