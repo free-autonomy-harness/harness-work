@@ -728,8 +728,19 @@ class GitHub:
         return self._request("GET", f"/repos/{repo}/issues/{number}")
 
     def get_comments(self, repo: str, number: int) -> list[dict[str, Any]]:
-        data = self._request("GET", f"/repos/{repo}/issues/{number}/comments")
-        return list(data or [])
+        # Пагинация обязательна: иначе долгие issue с >30 комментариями
+        # отдают только первую страницу, и свежие вердикты/evidence теряются.
+        comments: list[dict[str, Any]] = []
+        for page in range(1, 11):  # 1000 комментариев — потолок
+            data = self._request(
+                "GET", f"/repos/{repo}/issues/{number}/comments?per_page=100&page={page}"
+            ) or []
+            if not isinstance(data, list):
+                break
+            comments.extend(item for item in data if isinstance(item, dict))
+            if len(data) < 100:
+                break
+        return comments
 
     def get_file(self, repo: str, path: str, ref: str = "main") -> str | None:
         """Файл из репозитория (contents API); нет файла → None."""

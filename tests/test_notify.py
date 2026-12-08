@@ -305,6 +305,80 @@ class NotifyTest(unittest.TestCase):
             self.assertIn("mistral: success / 840 s", body)
             self.assertNotIn("PROMPT_SENTINEL", body)
 
+    def test_update_state_preserves_trailing_cost_report(self) -> None:
+        """Хвост комментария (cost-отчёт прошлого прогона) не стирается без нового."""
+        existing = [
+            {
+                "id": 10,
+                "user": {"login": BOT},
+                "body": (
+                    "text\n\n"
+                    + notify.STATE_MARKER
+                    + "\n```json\n{\"iteration\": 2, \"finished\": false}\n```\n"
+                    + "\n## Стоимость прогона\n\ncost-table-total-123\n"
+                ),
+            }
+        ]
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_api(method, path, token, data=None):
+            calls.append((method, path, data))
+            if method == "GET" and "/comments?" in path:
+                return existing
+            return None
+
+        with mock.patch.object(notify, "api", side_effect=fake_api):
+            notify.update_state("tok", "o/core", 14, {"summary": "готово"})
+
+        patched = next(
+            d for m, p, d in calls
+            if m == "PATCH" and p.endswith("/issues/comments/10")
+        )
+        self.assertIn("cost-table-total-123", patched["body"])
+        self.assertIn('"summary": "готово"', patched["body"])
+
+    def test_update_state_replaces_trailing_content_when_new_extra_provided(self) -> None:
+        """Новый cost-отчёт (extra_body) заменяет прежний хвост целиком."""
+        existing = [
+            {
+                "id": 10,
+                "user": {"login": BOT},
+                "body": (
+                    "text\n\n"
+                    + notify.STATE_MARKER
+                    + "\n```json\n{\"iteration\": 2}\n```\n"
+                    + "\n## Стоимость прогона\n\ncost-old-total\n"
+                ),
+            }
+        ]
+        calls: list[tuple[str, str, dict | None]] = []
+
+        def fake_api(method, path, token, data=None):
+            calls.append((method, path, data))
+            if method == "GET" and "/comments?" in path:
+                return existing
+            return None
+
+        with mock.patch.object(notify, "api", side_effect=fake_api):
+            notify.update_state(
+                "tok", "o/core", 14, {"summary": "s"}, extra_body="## Стоимость\ncost-new-total"
+            )
+
+        patched = next(
+            d for m, p, d in calls
+            if m == "PATCH" and p.endswith("/issues/comments/10")
+        )
+        self.assertIn("cost-new-total", patched["body"])
+        self.assertNotIn("cost-old-total", patched["body"])
+
+    def test_render_state_uses_env_max_iterations(self) -> None:
+        with mock.patch.dict(os.environ, {"HARNESS_MAX_CONTINUES_PER_ISSUE": "42"}):
+            out = notify.render_state({"iteration": 3})
+        self.assertIn("**3** / 42", out)
+        with mock.patch.dict(os.environ, {"HARNESS_MAX_CONTINUES_PER_ISSUE": "not-a-number"}):
+            out = notify.render_state({"iteration": 3})
+        self.assertIn("**3** / 30", out)
+
     def test_scripts_import_in_script_mode(self) -> None:
         """CI запускает `python scripts/x.py`: корень репозитория не в sys.path."""
         env = dict(os.environ)

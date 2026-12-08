@@ -84,6 +84,26 @@ def parse_run_name(name: str) -> tuple[str | None, int | None]:
 STATE_MARKER = "<!-- harness-state v1 -->"
 
 
+def state_extra(body: str) -> str:
+    """Текст ПОСЛЕ ```-блока state (например, cost-отчёт из load_usage).
+
+    Состояние переписывается целиком (PATCH того же комментария): если просто
+    перерендерить state, чужой хвост (cost-отчёт прошлого прогона, заметки)
+    теряется. Возвращаем хвост, чтобы update_state мог его сохранить.
+    """
+    marker_at = body.find(STATE_MARKER)
+    if marker_at < 0:
+        return ""
+    rest = body[marker_at + len(STATE_MARKER):]
+    open_at = rest.find("```")
+    if open_at < 0:
+        return ""
+    close_at = rest.find("```", open_at + 3)
+    if close_at < 0:
+        return ""
+    return rest[close_at + 3:].strip()
+
+
 def fetch_comments(token: str, repo: str, issue: int) -> list[dict[str, Any]]:
     comments: list[dict[str, Any]] = []
     page = 1
@@ -251,8 +271,12 @@ def attach_cost_report(notify_body: str, artifact_dir: Path, work_run_url: str =
 
 def render_state(state: dict[str, Any]) -> str:
     lines = ["## Harness: состояние итерации", ""]
+    try:
+        max_iterations = int(os.environ.get("HARNESS_MAX_CONTINUES_PER_ISSUE", "30") or "30")
+    except ValueError:
+        max_iterations = 30
     if state.get("iteration") is not None:
-        lines.append(f"- Итерация: **{state['iteration']}** / 7")
+        lines.append(f"- Итерация: **{state['iteration']}** / {max_iterations}")
     if state.get("finished") is not None:
         done = "да ✅" if str(state.get("finished")).lower() in {"1", "true", "yes"} else "нет — работа продолжается"
         lines.append(f"- Завершено: **{done}**")
@@ -301,8 +325,16 @@ def update_state(
         state.setdefault("finished", False)
         state.setdefault("plan", [])
         body = render_state(state)
-        if extra_body.strip():
-            body = body.rstrip() + "\n\n" + extra_body.strip()
+        tail = extra_body.strip()
+        if not tail and comment_id is not None:
+            # Хвост (cost-отчёт прошлого прогона, заметки) не должен затираться,
+            # если новое дополнение не передано (например, путь провала).
+            for comment in comments:
+                if int(comment.get("id", 0)) == comment_id:
+                    tail = state_extra(str(comment.get("body") or ""))
+                    break
+        if tail:
+            body = body.rstrip() + "\n\n" + tail
         if comment_id is not None:
             api("PATCH", f"/repos/{repo}/issues/comments/{comment_id}", token, {"body": body})
         else:

@@ -1165,5 +1165,34 @@ class VerdictCommentDedupTest(unittest.TestCase):
         self.assertEqual(comments, [("comment", "o/core", 13)])
 
 
+class GetCommentsPaginationTest(unittest.TestCase):
+    """get_comments обязан тянуть все страницы, а не только первую (30 шт.).
+
+    Долгоживущий founding issue копит сотни комментариев; без пагинации
+    ревьюер терял самые свежие evidence/вердикты из конца списка.
+    """
+
+    def test_get_comments_walks_pages(self) -> None:
+        gh = tu.GitHub("t")
+        calls: list[str] = []
+
+        def fake_request(method, path, data=None):
+            calls.append(path)
+            if path.endswith("page=1"):
+                return [{"id": i, "body": f"c{i}"} for i in range(100)]
+            if path.endswith("page=2"):
+                return [{"id": 100 + i, "body": f"c{100 + i}"} for i in range(7)]
+            raise AssertionError(f"unexpected path {path}")
+
+        with mock.patch.object(gh, "_request", side_effect=fake_request):
+            comments = gh.get_comments("o/core", 13)
+
+        self.assertEqual(len(comments), 107)
+        self.assertEqual(calls, [
+            "/repos/o/core/issues/13/comments?per_page=100&page=1",
+            "/repos/o/core/issues/13/comments?per_page=100&page=2",
+        ])
+
+
 if __name__ == "__main__":
     unittest.main()
