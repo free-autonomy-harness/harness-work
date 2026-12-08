@@ -565,14 +565,18 @@ def create_spec_pr(
     Доверенный шаг: спецификацию создаёт workflow тестирующего юзера, а не
     агент; PR оператор может посмотреть, но это data-файл, не код.
 
-    Три правила, которые дают живой прогон (были 422 и дубли PR):
+    Правила, которые дают живой прогон (были 422 и дубли PR):
     1) ветка стабильная — `harness/spec-<исходное ишью>`, а не с меткой времени:
        повторный вердикт обновляет ту же ветку, а не плодит новые;
     2) обновление файла требует `sha` текущего блоба — без него GitHub
        отвечает 422 «sha can't be empty» (файл уже есть на main);
-    3) если SPEC.md уже совпадает с содержимым — PR не создаётся вовсе.
+    3) если SPEC.md уже совпадает с содержимым — PR не создаётся вовсе;
+    4) существующая ветка пересобирается от актуального base (живой случай:
+       harness-sandbox#15 — ветка осталась на старом base, PR конфликтовал с
+       main и снимок терялся).
     """
-    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    # Ветка стабильная: без метки времени (старый `stamp` не используется —
+    # снимок обновляет одну и ту же ветку, иначе плодились дубли PR).
     branch = f"harness/spec-{source_issue}"
 
     # 1) SPEC.md уже совпадает -> делать нечего.
@@ -586,7 +590,7 @@ def create_spec_pr(
             "reason": "SPEC.md уже совпадает с требуемым снимком",
         }
 
-    # 2) ветка: создать от base или взять существующую.
+    # 2) ветка: создать от base или пересобрать от base.
     base = gh._request("GET", f"/repos/{target_repo}/git/ref/heads/{base_branch}")  # noqa: SLF001
     base_sha = str(base["object"]["sha"])
     try:
@@ -598,10 +602,32 @@ def create_spec_pr(
     except urllib.error.HTTPError as exc:
         if exc.code != 422:
             raise
+        # Ветка уже есть. Раньше снимок дописывался поверх её прежнего
+        # коммита — тогда PR упирался в конфликт с main (живой случай:
+        # harness-sandbox#15, mergeable_state=dirty) и снимок терялся:
+        # merge не проходил, PR закрывался как устаревший.
+        # Пересобираем ветку от актуального base — PR снова одно-коммитный
+        # и мержится без конфликта.
         ref = gh._request(  # noqa: SLF001
             "GET", f"/repos/{target_repo}/git/ref/heads/{branch}"
         )
-        base_sha = str(ref["object"]["sha"])
+        old_sha = str(ref["object"]["sha"])
+        if old_sha != base_sha:
+            try:
+                gh._request(  # noqa: SLF001
+                    "PATCH",
+                    f"/repos/{target_repo}/git/refs/heads/{branch}",
+                    {"sha": base_sha, "force": True},
+                )
+            except urllib.error.HTTPError as reset_exc:
+                # Не смогли пересобрать ветку (нет прав на force-update) —
+                # продолжаем со старой ветки, но предупреждаем: PR может
+                # конфликтовать с main, merge доделает spec-merge.
+                print(
+                    f"[test-user] spec: не удалось пересобрать {branch} от base "
+                    f"({reset_exc}); PR может конфликтовать с main",
+                    file=sys.stderr,
+                )
 
     # 3) запись файла: если он уже есть в ветке — нужен его blob sha.
     payload: dict[str, Any] = {
@@ -863,30 +889,56 @@ def reopen_parent_for_child(gh: GitHub, repo: str, parent_number: int) -> bool:
 
 
 def render_spec_merge_note(spec: dict[str, Any]) -> str:
-    """Комментарий в issue о судьбе SPEC PR."""
+    """Комментарий в issue о судьбе SPEC PR.
+
+    Комментарий обязан честно говорить, ЧТО произошло с SPEC.md в проекте:
+    иначе надзор «идёт от этого SPEC.md», хотя снимок в проект не попал
+    (живой случай: harness-sandbox#15 — PR закрыт без merge, а в issue было
+    написано «надзор идёт от этого SPEC.md»).
+    """
     pr = spec.get("pr")
-    lines = ["## SPEC: снимок требований передан в проект", ""]
+    merged = bool(spec.get("merged"))
+    skipped = bool(spec.get("skipped"))
+    merge_error = spec.get("merge_error")
+    closed_without_merge = str(spec.get("state") or "") == "closed" and not merged
+    # Надзор идёт от SPEC.md только когда снимок реально в проекте:
+    # либо PR слит, либо SPEC.md на base уже совпадает со снимком.
+    spec_in_project = merged or skipped
+    title = (
+        "## SPEC: снимок требований передан в проект"
+        if spec_in_project
+        else "## SPEC: снимок требований в проект не попал"
+    )
+    lines = [title, ""]
     if pr:
         lines.append(f"- PR: #{pr}")
-    merged = spec.get("merged")
     if merged:
         lines.append("- Состояние: **слит автоматически** ✅")
+    elif merge_error:
+        lines.append(f"- Состояние: merge не выполнен — {merge_error}")
+    elif closed_without_merge:
+        lines.append("- Состояние: PR закрыт без merge ❌")
     elif spec.get("merge_dispatched"):
         lines.append(
             "- Состояние: запрос на merge отправлен (Admin App), результат не подтверждён"
         )
-    elif spec.get("merge_error"):
-        lines.append(f"- Состояние: merge не выполнен — {spec['merge_error']}")
     else:
         lines.append("- Состояние: merge не запрашивался")
-    if spec.get("skipped"):
+    if skipped:
         lines.append(f"- {spec.get('reason') or 'SPEC уже совпадает — PR не нужен'}")
     if spec.get("branch"):
         lines.append(f"- Ветка: `{spec['branch']}`")
     lines += [
         "",
-        "Дальше надзор живого проекта идёт от этого SPEC.md "
-        "(расхождение с ним = новое ишью).",
+        (
+            "Дальше надзор живого проекта идёт от этого SPEC.md "
+            "(расхождение с ним = новое ишью)."
+            if spec_in_project
+            else (
+                "Новый снимок в проекте пока не появился: надзор продолжает идти "
+                "от прежнего SPEC.md (или изначального ишью)."
+            )
+        ),
     ]
     return "\n".join(lines)
 
@@ -929,7 +981,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--spec-repo", default="",
                         help="target-репо: при вердикте done — SPEC.md PR туда")
     parser.add_argument("--spec-branch", default="main",
-                        help="base-ветка для SPEC PR")
+                        help="base-ветка target-репо: оттуда читается SPEC.md "
+                             "(надзор после done) и в неё открывается SPEC PR")
     parser.add_argument("--target-alias", default="",
                         help="alias проекта из core/targets (sandbox): задачи "
                              "получают его в заголовке и лейбле target:<alias>, "

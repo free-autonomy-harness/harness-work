@@ -264,6 +264,145 @@ class SpecTest(unittest.TestCase):
             any(m == "POST" and p.endswith("/pulls") for m, p, _ in calls)
         )
 
+    def test_create_spec_pr_resets_stale_branch_to_base(self) -> None:
+        """Ветка SPEC пересобирается от base — иначе PR конфликтует с main.
+
+        Живой повод (2026-12-08): harness-sandbox#15 — ветка `harness/spec-13`
+        осталась на старом base, снимок лёг поверх него, PR был `dirty`
+        (mergeable_state=dirty) и снимок терялся. Теперь ветка сбрасывается на
+        актуальный base, и PR снова одно-коммитный.
+        """
+        calls: list[tuple[str, str, dict | None]] = []
+
+        class FakeGH:
+            def get_file(self, repo, path, ref="main"):
+                return "# SPEC old\n"
+
+            def _request(self, method, path, data=None):
+                calls.append((method, path, data))
+                if method == "GET" and path.endswith("/git/ref/heads/main"):
+                    return {"object": {"sha": "b" * 40}}
+                if method == "POST" and path.endswith("/git/refs"):
+                    raise urllib.error.HTTPError(path, 422, "already exists", None, None)
+                if method == "GET" and path.endswith("/git/ref/heads/harness/spec-13"):
+                    return {"object": {"sha": "s" * 40}}
+                if method == "PATCH" and "/git/refs/heads/harness/spec-13" in path:
+                    return {"object": {"sha": "b" * 40}}
+                if method == "GET" and "/contents/SPEC.md" in path:
+                    return {"sha": "blob-sha-123"}
+                if method == "PUT" and "/contents/SPEC.md" in path:
+                    return {"commit": {"sha": "c" * 40}}
+                if method == "GET" and "/pulls?state=open" in path:
+                    return []
+                if method == "POST" and path.endswith("/pulls"):
+                    return {"number": 12}
+                raise AssertionError(f"unexpected {method} {path}")
+
+        result = tu.create_spec_pr(
+            FakeGH(),  # type: ignore[arg-type]
+            target_repo="o/sandbox",
+            base_branch="main",
+            spec_content="# SPEC new\n",
+            source_issue=13,
+            token="t",
+        )
+        self.assertEqual(result["pr"], 12)
+        methods = [(m, p) for m, p, _ in calls]
+        self.assertIn(("PATCH", "/repos/o/sandbox/git/refs/heads/harness/spec-13"), methods)
+        # сброс на актуальный base (sha main), force=True
+        patch = next(c for c in calls if c[0] == "PATCH")
+        self.assertEqual(patch[2], {"sha": "b" * 40, "force": True})
+        # сброс ДО записи файла: иначе коммит лёг бы на старый base
+        self.assertLess(methods.index(("PATCH", "/repos/o/sandbox/git/refs/heads/harness/spec-13")),
+                        methods.index(("PUT", "/repos/o/sandbox/contents/SPEC.md")))
+
+    def test_create_spec_pr_survives_forbidden_branch_reset(self) -> None:
+        """Нет прав на force-update — шаг не роняет весь прогон."""
+        calls: list[tuple[str, str, dict | None]] = []
+
+        class FakeGH:
+            def get_file(self, repo, path, ref="main"):
+                return "# SPEC old\n"
+
+            def _request(self, method, path, data=None):
+                calls.append((method, path, data))
+                if method == "GET" and path.endswith("/git/ref/heads/main"):
+                    return {"object": {"sha": "b" * 40}}
+                if method == "POST" and path.endswith("/git/refs"):
+                    raise urllib.error.HTTPError(path, 422, "already exists", None, None)
+                if method == "GET" and path.endswith("/git/ref/heads/harness/spec-13"):
+                    return {"object": {"sha": "s" * 40}}
+                if method == "PATCH":
+                    raise urllib.error.HTTPError(path, 403, "Forbidden", None, None)
+                if method == "GET" and "/contents/SPEC.md" in path:
+                    return {"sha": "blob-sha-123"}
+                if method == "PUT" and "/contents/SPEC.md" in path:
+                    return {"commit": {"sha": "c" * 40}}
+                if method == "GET" and "/pulls?state=open" in path:
+                    return []
+                if method == "POST" and path.endswith("/pulls"):
+                    return {"number": 12}
+                raise AssertionError(f"unexpected {method} {path}")
+
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            result = tu.create_spec_pr(
+                FakeGH(),  # type: ignore[arg-type]
+                target_repo="o/sandbox",
+                base_branch="main",
+                spec_content="# SPEC new\n",
+                source_issue=13,
+                token="t",
+            )
+        self.assertEqual(result["pr"], 12)
+        self.assertIn("не удалось пересобрать", stderr.getvalue())
+
+
+class SpecMergeNoteTest(unittest.TestCase):
+    """Комментарий о судьбе SPEC PR должен совпадать с фактом."""
+
+    def test_merged_snapshot_supervises_from_spec(self) -> None:
+        note = tu.render_spec_merge_note(
+            {"pr": 24, "merged": True, "branch": "harness/spec-13"}
+        )
+        self.assertIn("слит автоматически", note)
+        self.assertIn("надзор живого проекта идёт от этого SPEC.md", note)
+
+    def test_skipped_snapshot_supervises_from_spec(self) -> None:
+        note = tu.render_spec_merge_note(
+            {"skipped": True, "reason": "SPEC.md уже совпадает с требуемым снимком"}
+        )
+        self.assertIn("уже совпадает", note)
+        self.assertIn("надзор живого проекта идёт от этого SPEC.md", note)
+
+    def test_closed_pr_does_not_claim_spec_is_in_project(self) -> None:
+        """Живой повод (2026-12-08): PR #15 закрыли без merge, а в issue было
+        написано «надзор идёт от этого SPEC.md» — надзор шёл от старого файла.
+        """
+        note = tu.render_spec_merge_note(
+            {"pr": 15, "merge_dispatched": True, "state": "closed",
+             "branch": "harness/spec-13"}
+        )
+        self.assertIn("PR закрыт без merge", note)
+        self.assertNotIn("надзор живого проекта идёт от этого SPEC.md", note)
+        self.assertIn("Новый снимок в проекте пока не появился", note)
+
+    def test_merge_error_does_not_claim_spec_is_in_project(self) -> None:
+        note = tu.render_spec_merge_note(
+            {"pr": 15, "merge_error": "403 Forbidden", "branch": "harness/spec-13"}
+        )
+        self.assertIn("merge не выполнен", note)
+        self.assertNotIn("надзор живого проекта идёт от этого SPEC.md", note)
+
+    def test_unconfirmed_merge_is_not_reported_as_merged(self) -> None:
+        note = tu.render_spec_merge_note(
+            {"pr": 15, "merge_dispatched": True, "state": "open",
+             "branch": "harness/spec-13"}
+        )
+        self.assertIn("результат не подтверждён", note)
+        self.assertNotIn("слит автоматически", note)
+        self.assertIn("Новый снимок в проекте пока не появился", note)
+
 
 class FallbackChainTest(unittest.TestCase):
     def setUp(self) -> None:

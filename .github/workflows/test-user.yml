@@ -24,6 +24,11 @@ on:
         required: false
         type: string
         default: ""
+      spec_branch:
+        description: "base-ветка target-репо для SPEC.md (чтение требований и PR)"
+        required: false
+        type: string
+        default: "main"
       target_alias:
         description: "Alias проекта из core/targets (например sandbox) — задачи получают target:<alias>"
         required: false
@@ -126,6 +131,7 @@ jobs:
           ISSUE_REPO_IN: ${{ github.event.inputs.issue_repo }}
           ISSUE_NUMBER: ${{ github.event.inputs.issue }}
           SPEC_REPO: ${{ github.event.inputs.spec_repo }}
+          SPEC_BRANCH: ${{ github.event.inputs.spec_branch || 'main' }}
           TARGET_ALIAS: ${{ github.event.inputs.target_alias }}
           MERGE_SPEC: ${{ github.event.inputs.merge_spec }}
           DIARY_ISSUE: ${{ github.event.inputs.diary_issue }}
@@ -136,6 +142,9 @@ jobs:
                 --out-dir out)
           if [ -n "$SPEC_REPO" ]; then
             ARGS+=(--spec-repo "$SPEC_REPO")
+          fi
+          if [ -n "$SPEC_BRANCH" ]; then
+            ARGS+=(--spec-branch "$SPEC_BRANCH")
           fi
           if [ -n "$TARGET_ALIAS" ]; then
             ARGS+=(--target-alias "$TARGET_ALIAS")
