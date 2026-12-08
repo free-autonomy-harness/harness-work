@@ -110,8 +110,8 @@ def known_models() -> str:
 # Без подсказки агент сдаёт патч, который падает на publish (живой баг
 # lab issue-16: vitest без coverage-провайдера).
 PROFILE_HINTS: dict[str, list[str]] = {
-    "node-vite": [
-        "Профиль `node-vite` проверяется в core до PR и внешним verifier-ом,",
+    "node-app": [
+        "Профиль `node-app` проверяется в core до PR и внешним verifier-ом,",
         "поэтому в коммите обязаны быть:",
         "- lockfile (`package-lock.json`) в корне — иначе `npm ci` невозможен;",
         "- scripts `typecheck`, `test` (или `test:coverage`) и `build`;",
@@ -123,7 +123,19 @@ PROFILE_HINTS: dict[str, list[str]] = {
         "`/<repo>/` — production HTML без `/src/main.tsx`, корректные MIME, "
         "без console/page/network errors.",
     ],
+    "static-site": [
+        "Профиль `static-site` проверяется в core до PR и внешним verifier-ом:",
+        "- `npm ci` НЕ требуется: node-зависимости сайту не нужны, добавление "
+        "deps проблему не решает;",
+        "- нужна входная HTML-страница в корне (например `index.html`) и "
+        "непустые локальные ссылки/ассеты — битая ссылка валит проверку;",
+        "- внешний `external/verify` проверяет структуру и ссылки, а после "
+        "деплоя — HTTP-ответ опубликованной страницы (браузерный smoke не "
+        "требуется).",
+    ],
 }
+# Историческое имя профиля (`node-vite`) — тот же node-app.
+PROFILE_HINTS["node-vite"] = PROFILE_HINTS["node-app"]
 
 
 def verify_checks(raw: str) -> str:
