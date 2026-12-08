@@ -729,6 +729,11 @@ class FakeGH:
         self.calls.append(("comment", repo, number))
         return {}
 
+    def _request(self, method: str, path: str, data: dict | None = None):
+        # P4.7: карточка проекта обновляется PATCH'ом — записываем для ассертов.
+        self.calls.append((method.lower(), path))
+        return {}
+
     def create_issue(self, repo: str, title: str, body: str = "",
                      labels: list[str] | None = None) -> dict:
         self.calls.append(("create_issue", repo, title, tuple(labels or ())))
@@ -1150,11 +1155,19 @@ class VerdictCommentDedupTest(unittest.TestCase):
 
         self.assertFalse(tu.verdict_comment_exists(GH(), "o/core", 13, self._comment()))
 
-    def test_main_skips_duplicate_full_report(self) -> None:
+    def test_main_card_created_once_no_duplicate_comments(self) -> None:
+        # P4.7: полный вердикт уже есть, но карточки ещё нет — она создаётся
+        # один раз; повторный прогон обновляет её, а не плодит комментарии.
         gh = FakeGH()
         gh.comments = [{"body": self._comment()}]
         self._run_main(gh)
-        self.assertEqual([c for c in gh.calls if c[0] == "comment"], [])
+        self.assertEqual(len([c for c in gh.calls if c[0] == "comment"]), 1)
+        # второй прогон: карточка уже есть — новых comment-вызовов нет
+        gh2 = FakeGH()
+        gh2.comments = [{"body": self._comment()},
+                        {"id": 42, "body": "<!-- test-user-card v1 -->\nold"}]
+        self._run_main(gh2)
+        self.assertEqual([c for c in gh2.calls if c[0] == "comment"], [])
 
     def test_main_posts_changed_full_report(self) -> None:
         gh = FakeGH()

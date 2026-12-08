@@ -397,6 +397,50 @@ def render_comment(verdict: dict[str, Any], *, live_url: str, shots: list[Path])
     return "\n".join(lines)
 
 
+CARD_MARKER = "<!-- test-user-card v1 -->"
+CHRONICLE_URL = "https://free-autonomy-harness.github.io/harness-chronicle/"
+
+
+def upsert_project_card(
+    core: GitHub,
+    repo: str,
+    number: int,
+    verdict: dict[str, Any],
+    *,
+    tasks: list[dict[str, Any]],
+    chronicle_url: str = CHRONICLE_URL,
+) -> None:
+    """P4.7: одно актуальное сообщение карточки проекта (update-in-place).
+
+    Родитель проекта живёт вечно; вердикты не плодят комментарии — карточка
+    обновляется. Ссылка на хронику; открытые задачи — саб-ишью вердикта.
+    """
+    kind = str(verdict.get("verdict") or "unknown")
+    task_lines = (
+        "\n".join(
+            f"- {('#' + str(t['number']) + ' ') if t.get('number') else ''}{t.get('title', '')}"
+            for t in tasks
+        ) or "- —"
+    )
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    body = (
+        f"{CARD_MARKER}\n## Карточка проекта\n\n"
+        f"- Надзор: {'от SPEC.md' if kind == 'done' else 'от исходного ишью'}\n"
+        f"- Последний вердикт: **{kind}** (обновлено {stamp})\n"
+        f"- Открытые задачи:\n{task_lines}\n\n"
+        f"Хроника проекта: {chronicle_url}\n"
+    )
+    existing = None
+    for comment in core.get_comments(repo, number):
+        if CARD_MARKER in str(comment.get("body") or ""):
+            existing = comment
+            break
+    if existing is not None:
+        core._request("PATCH", f"/repos/{repo}/issues/comments/{existing['id']}", {"body": body})
+    else:
+        core.comment(repo, number, body)
+
+
 def _canonical_verdict_comment(body: str) -> str:
     """Текст полного вердикта без маркера и хвостовых пробелов — для дедупа."""
     return "\n".join(
@@ -1066,13 +1110,13 @@ def main(argv: list[str] | None = None) -> int:
     queued: list[dict[str, Any]] = []
     spec_result: dict[str, Any] | None = None
     if not args.dry_run:
-        if not verdict_comment_exists(core, args.issue_repo, args.issue, comment):
-            core.comment(args.issue_repo, args.issue, comment)
-        else:
-            print(
-                f"[test-user] полный вердикт на #{args.issue} уже опубликован — пропуск",
-                file=sys.stderr,
-            )
+        upsert_project_card(
+            core,
+            args.issue_repo,
+            args.issue,
+            verdict,
+            tasks=pick_queued_tasks(verdict),
+        )
         parent_repo = args.issue_repo
         for task in pick_queued_tasks(verdict):
             # Заголовок и лейбл должны называть ПРОЕКТ, а не «test-user»:
