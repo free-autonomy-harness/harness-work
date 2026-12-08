@@ -4,4 +4,8 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cd "${SCRIPT_DIR}/.."
-python3 -m unittest discover -s tests -v
+
+# Интерпретатор переопределяется в CI (PYTHON_BIN=python от setup-python),
+# чтобы установка зависимостей и прогон тестов шли ОДНИМ и тем же Python.
+PYTHON_BIN="${PYTHON_BIN:-python3}"
+"${PYTHON_BIN}" -m unittest discover -s tests -v
