@@ -7,7 +7,9 @@
 """
 from __future__ import annotations
 
+import io
 import json
+import urllib.request
 import os
 import sys
 import tempfile
@@ -494,3 +496,16 @@ class NvidiaPayloadTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class NoAuthRedirectTest(unittest.TestCase):
+    def test_redirect_to_blobstorage_strips_authorization(self) -> None:
+        # Живой баг 2026-12-09: скачивание zip артефакта → 302 на blobstorage,
+        # Bearer повторно не отправляется (иначе 401).
+        handler = extractor._NoAuthRedirect()
+        req = urllib.request.Request("https://api.github.com/x")
+        req.add_header("Authorization", "Bearer secret")
+        new = handler.redirect_request(req, io.BytesIO(), 302, "Found", {}, "https://blobstorage.example/zip")
+        self.assertIsNotNone(new)
+        headers = {k.lower(): v for k, v in new.header_items()}
+        self.assertNotIn("authorization", headers)

@@ -29,6 +29,24 @@ import tempfile
 import urllib.error
 import urllib.request
 import zipfile
+
+
+class _NoAuthRedirect(urllib.request.HTTPRedirectHandler):
+    """Скачивание артефакта: редирект на blobstorage идёт без Authorization.
+
+    Живой баг первого запуска (2026-12-09): /artifacts/<id>/zip → 302 на
+    подписанный URL, который отвечает 401, если передать Bearer повторно.
+    """
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None:
+            new.headers.pop("Authorization", None)
+            new.headers.pop("authorization", None)
+        return new
+
+
+_opener = urllib.request.build_opener(_NoAuthRedirect)
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -117,7 +135,7 @@ class GitHubAPI:
             headers["Content-Type"] = "application/json"
         req = urllib.request.Request(url, data=body, headers=headers, method=method)
         try:
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with _opener.open(req, timeout=timeout) as resp:
                 payload = resp.read()
         except urllib.error.HTTPError as exc:
             detail = exc.read().decode("utf-8", "replace")
@@ -414,7 +432,7 @@ def post_json(
         headers=headers,
     )
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with _opener.open(req, timeout=timeout) as resp:
             data = json.loads(resp.read(4_000_000))
     except urllib.error.HTTPError as exc:
         detail = exc.read().decode("utf-8", "replace")[:300]
