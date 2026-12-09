@@ -54,7 +54,11 @@ def validate_role(role: str) -> str:
 
 
 def roles_prompt() -> str:
-    """Список ролей для prompt'а агента (тег → модель)."""
+    """Список ролей для prompt'а агента (тег → модель).
+
+    Формат общий для RU/EN шаблонов промпта: теги и модели — единый источник
+    истины (`ROLE_MODELS`).
+    """
     return "\n".join(f"- `{tag}` → `{model}`" for tag, model in ROLE_MODELS.items())
 
 

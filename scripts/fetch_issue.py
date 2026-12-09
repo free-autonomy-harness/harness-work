@@ -12,7 +12,9 @@ import urllib.request
 from pathlib import Path
 
 import structured_memory
+from complexity import resolve_complexity
 from issue_summary import strip_run_summary
+from subagent_protocol import roles_prompt
 
 
 TRUE_VALUES = {"1", "true", "yes", "on"}
@@ -381,6 +383,19 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         return 1
+    # P5.2: уровень сложности — лейбл `complexity:N` переопределяет
+    # детерминированную эвристику. Отчёт (с разбором эвристики) всегда
+    # пишется в артефакт как shadow-данные для калибровки A/B, но к цепочке
+    # применяется только при включённой градации (HARNESS_COMPLEXITY_GRADING
+    # в run_agent.sh). Битый ручной оверрайд — громкая ошибка прогона.
+    labels = [str(label.get("name") or "") for label in issue.get("labels", [])]
+    try:
+        complexity_report = resolve_complexity(
+            str(issue.get("title") or ""), task_body, labels
+        )
+    except ValueError as exc:
+        print(f"error: issue {args.repo}#{args.issue}: {exc}", file=sys.stderr)
+        return 1
     memory_section, memory_report = memory_context(
         target=args.target,
         issue=args.issue,
@@ -425,6 +440,9 @@ def main(argv: list[str] | None = None) -> int:
             "KNOWN_MODELS": known_models(lang),
             "VERIFY_CHECKS": verify_checks(args.verify_json, lang),
             "MEMORY_SECTION": memory_section,
+            # P5.3: список тегов ролей субагентов — из единого источника
+            # (subagent_protocol.ROLE_MODELS), чтобы prompt и код не расходились.
+            "SUBAGENT_ROLES": roles_prompt(),
         },
     )
     out_dir = Path(args.out_dir)
@@ -448,6 +466,12 @@ def main(argv: list[str] | None = None) -> int:
             ensure_ascii=False,
         )
         + "\n",
+        encoding="utf-8",
+    )
+    # P5.2: уровень сложности и разбор эвристики — в артефакт (shadow-данные
+    # для калибровки порогов по живым прогонам, см. complexity.py).
+    (out_dir / "complexity.json").write_text(
+        json.dumps(complexity_report, indent=2, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
     print(f"prompt written: {out_dir / 'prompt.txt'}")

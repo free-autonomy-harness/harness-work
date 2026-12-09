@@ -1328,6 +1328,10 @@ def _main(argv: list[str] | None = None) -> int:
         "key_slot": key_slot["slot"],
         "key_slots": key_slot["slots"],
     }
+    # P5.2: уровень сложности пишется в meta только при активной градации,
+    # чтобы baseline-артефакты (и их потребители) оставались как раньше.
+    if complexity_level:
+        meta["complexity_level"] = complexity_level
 
     disabled = {name.strip() for name in args.disabled_routes.split(",") if name.strip() not in ("", "none")}
     available_routes = [r for r in chain if r["name"] not in disabled]

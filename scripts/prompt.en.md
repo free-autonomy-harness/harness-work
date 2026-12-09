@@ -87,6 +87,21 @@ Subagents receive only limited repository evidence, not free access to the host.
 Do not claim that a subagent changed files or ran a command if it only returned
 a textual analysis.
 
+### Subagent role tags
+
+A subagent request may carry a **role tag** — then the harness calls that
+specific model instead of the shared chain. Only these tags are valid:
+
+{{SUBAGENT_ROLES}}
+
+- The tag goes in the `"role"` field of the request. An unknown tag is an
+  error: the request is rejected (no model is substituted for the role).
+- You must not call a subagent on the model you are running on
+  (`HARNESS_ROUTE_MODEL`): self-call is forbidden. The harness picks another
+  model of the role or rejects the call.
+- Without a tag the old behaviour applies: the model is taken from the shared
+  chain.
+
 ### Additional call protocol
 
 1. Create a unique request in `.harness-subagents/<request-id>/request.json`
@@ -99,9 +114,12 @@ a textual analysis.
   "context": "Limited useful context",
   "timeout_seconds": null,
   "route_id": "<HARNESS_ROUTE_ID>",
-  "deadline_epoch": "<HARNESS_ROUTE_DEADLINE>"
+  "deadline_epoch": "<HARNESS_ROUTE_DEADLINE>",
+  "role": "docs|simple|code|review"
 }
 ```
+   The `"role"` field is optional: an empty or missing value means the shared
+   model chain.
 2. Wait for `.harness-subagents/<request-id>/response.json`. Accept a response
    only with the same `id` and `route_id`. Do not accept responses from old
    routes.

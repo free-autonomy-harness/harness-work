@@ -244,6 +244,9 @@ class MainPromptLanguageTest(unittest.TestCase):
                     "KNOWN_MODELS": fetch_issue.known_models(fetch_issue.LANG_RU),
                     "VERIFY_CHECKS": fetch_issue.verify_checks("", fetch_issue.LANG_RU),
                     "MEMORY_SECTION": "",
+                    # P5.3: плейсхолдер ролей должен быть подставлен и в
+                    # ожидаемом рендере, иначе ожидание != фактический prompt.
+                    "SUBAGENT_ROLES": fetch_issue.roles_prompt(),
                 },
             )
             self.assertEqual(prompt, expected)
@@ -315,3 +318,19 @@ class WorkflowLanguageTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class WorkflowExpressionTest(unittest.TestCase):
+    """Регрессия 2026-12-09 (startup failure): GitHub не поддерживает `%`."""
+
+    def test_no_modulo_operator_in_workflow_expressions(self) -> None:
+        import yaml
+        from pathlib import Path
+        text = Path(".github/workflows/agent.yml").read_text(encoding="utf-8")
+        doc = yaml.safe_load(text)
+        self.assertIsNotNone(doc)
+        # в expression-блоках не должно быть оператора % (GitHub не поддерживает)
+        import re
+        for match in re.finditer(r"\$\{\{([^}]+)\}\}", text):
+            expr = match.group(1)
+            self.assertNotIn("%", expr, f"modulo в expression: {expr[:80]}")

@@ -55,20 +55,26 @@ on:
         required: false
         type: string
         default: ""
+      complexity_grading:
+        description: "P5.2 A/B: градация сложности 1–6 → старт с минимально достаточной модели (off = обычный chain)"
+        required: false
+        type: choice
+        options:
+          - "off"
+          - "on"
+        default: "off"
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  # P5.1: N слотов по числу ключей (vars.HARNESS_KEY_SLOTS, default 1).
-  # Один ключ = один раннер: группа work-agent-slot-K пропускает не больше
-  # одного прогона, т.е. не больше N параллельных прогонов всего.
-  # Распределение issue→slot детерминированно: slot = issue % N (0 → N),
-  # поэтому разные issue уходят на разные ключи. При N=1 поведение как раньше:
-  # один слот, один прогон за раз. Две итерации одной issue всегда
-  # попадают в один слот и не пересекаются.
-  group: work-agent-slot-${{ inputs.key_slot || ((fromJSON(inputs.issue) % (vars.HARNESS_KEY_SLOTS || 1)) || (vars.HARNESS_KEY_SLOTS || 1)) }}
+  # P5.1: прогоны, dispatch'нутые core, идут в группу work-agent-slot-K
+  # (K = inputs.key_slot, 1..N, по одному прогону на слот) — итого не более
+  # N параллельных прогонов, по одному на ключ. Ручные запуски без slot
+  # работают как раньше (группа per-issue). GitHub expressions не умеют
+  # арифметику (%), поэтому job рассчитывает слот в шаге Resolve key slot.
+  group: ${{ inputs.key_slot && format('work-agent-slot-{0}', inputs.key_slot) || format('work-agent-{0}-{1}', inputs.target, inputs.issue) }}
   cancel-in-progress: false
 
 jobs:
@@ -200,14 +206,34 @@ jobs:
             --url "$RUN_URL" \
             --detail "target=$TARGET base=${BASE_SHA:0:12}, запуск контейнера"
 
+      # P5.1: слот = issue % N (0 → N), тот же счёт, что в core/dispatch
+      # и в work/scripts/key_slots.py. inputs.key_slot (от core/dispatch)
+      # имеет приоритет: его считал тот же dispatcher, что и лимит очереди.
+      - name: Resolve key slot
+        id: key-slot
+        env:
+          ISSUE: ${{ inputs.issue }}
+          KEY_SLOT: ${{ inputs.key_slot }}
+          KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
+        run: |
+          set -euo pipefail
+          SLOTS="${KEY_SLOTS:-1}"
+          if ! [[ "$SLOTS" =~ ^[0-9]+$ ]] || [ "$SLOTS" -lt 1 ]; then SLOTS=1; fi
+          if [[ "$ISSUE" =~ ^[0-9]+$ ]]; then ISSUE_N=$((10#$ISSUE)); else ISSUE_N=0; fi
+          SLOT="${KEY_SLOT:-}"
+          if ! [[ "$SLOT" =~ ^[0-9]+$ ]] || [ "$SLOT" -lt 1 ] || [ "$SLOT" -gt "$SLOTS" ]; then
+            SLOT=$((ISSUE_N % SLOTS))
+            if [ "$SLOT" -eq 0 ]; then SLOT=$SLOTS; fi
+          fi
+          echo "slot=$SLOT" >> "$GITHUB_OUTPUT"
+          echo "slot $SLOT of $SLOTS for issue ${ISSUE}"
+
       - name: Run Hermes model chain
         env:
-          # P5.1: прогон видит только свой ключ. Слот = inputs.key_slot
-          # (core/dispatch) или авто: issue % HARNESS_KEY_SLOTS (0 → N).
-          # Остальные NVIDIA_API_KEY_* в job не попадают; если нумерованного
-          # секрета нет — fallback на одиночный NVIDIA_API_KEY.
-          NVIDIA_API_KEY: ${{ secrets[format('NVIDIA_API_KEY_{0}', inputs.key_slot || ((fromJSON(inputs.issue) % (vars.HARNESS_KEY_SLOTS || 1)) || (vars.HARNESS_KEY_SLOTS || 1)))] || secrets.NVIDIA_API_KEY }}
-          HARNESS_KEY_SLOT: ${{ inputs.key_slot || ((fromJSON(inputs.issue) % (vars.HARNESS_KEY_SLOTS || 1)) || (vars.HARNESS_KEY_SLOTS || 1)) }}
+          # P5.1: прогон видит только свой ключ. Слот считается в шаге
+          # Resolve key slot (bash), не в expression — GitHub не умеет %.
+          NVIDIA_API_KEY: ${{ secrets[format('NVIDIA_API_KEY_{0}', steps.key-slot.outputs.slot)] || secrets.NVIDIA_API_KEY }}
+          HARNESS_KEY_SLOT: ${{ steps.key-slot.outputs.slot }}
           HARNESS_KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
           # Прямо не используется, если в chain задан timeout_seconds, но

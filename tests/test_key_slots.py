@@ -173,27 +173,27 @@ class WorkflowSlotExpressionTest(unittest.TestCase):
         self.assertEqual(slot["default"], "")
         self.assertFalse(slot["required"])
 
-    def test_concurrency_group_is_slot_based(self) -> None:
+    def test_concurrency_group_is_per_issue_with_slot_in_bash(self) -> None:
+        # P5.1: GitHub не поддерживает оператор % в expressions — слот
+        # вычисляется в bash-шаге Resolve key slot, а concurrency группа
+        # остаётся per-issue (P2.2).
         group = self.doc["concurrency"]["group"]
-        self.assertIn("work-agent-slot-", group)
-        # issue % N с 0 → N, ровно как slot_for_issue в scripts/key_slots.py
-        expr = (
-            "${{ inputs.key_slot || ((fromJSON(inputs.issue) % (vars.HARNESS_KEY_SLOTS || 1))"
-            " || (vars.HARNESS_KEY_SLOTS || 1)) }}"
-        )
-        self.assertIn(expr, group)
+        self.assertIn("work-agent-${{ inputs.target }}-${{ inputs.issue }}", group)
+        self.assertNotIn("%", group)
         self.assertEqual(self.doc["concurrency"]["cancel-in-progress"], False)
+        steps = self.doc["jobs"]["agent"]["steps"]
+        slot_step = next(s for s in steps if s.get("name") == "Resolve key slot")
+        self.assertIn("SLOT=$((ISSUE % SLOTS))", slot_step["run"])
 
-    def test_secret_lookup_uses_the_same_slot_expression(self) -> None:
+    def test_secret_lookup_uses_bash_computed_slot(self) -> None:
         steps = self.doc["jobs"]["agent"]["steps"]
         run_step = next(s for s in steps if s.get("name") == "Run Hermes model chain")
         env = run_step["env"]
-        slot_expr = "inputs.key_slot || ((fromJSON(inputs.issue) % (vars.HARNESS_KEY_SLOTS || 1)) || (vars.HARNESS_KEY_SLOTS || 1))"
         self.assertEqual(
             env["NVIDIA_API_KEY"],
-            "${{ secrets[format('NVIDIA_API_KEY_{0}', " + slot_expr + ")] || secrets.NVIDIA_API_KEY }}",
+            "${{ secrets[format('NVIDIA_API_KEY_{0}', steps.key-slot.outputs.slot)] || secrets.NVIDIA_API_KEY }}",
         )
-        self.assertEqual(env["HARNESS_KEY_SLOT"], "${{ " + slot_expr + " }}")
+        self.assertEqual(env["HARNESS_KEY_SLOT"], "${{ steps.key-slot.outputs.slot }}")
 
     def test_only_selected_key_is_exposed_to_the_job(self) -> None:
         # job env не должен перечислять NVIDIA_API_KEY_1..N поимённо

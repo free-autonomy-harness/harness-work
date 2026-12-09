@@ -14,6 +14,23 @@ VERIFY_JSON="${8:-}"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+# P5.2: градация сложности 1–6 → минимально достаточная модель. По умолчанию
+# выключена (обычный chain без изменений). HARNESS_COMPLEXITY_GRADING=1
+# включает выбор стартовой модели по уровню из out/complexity.json (лейбл
+# `complexity:N` или авто-оценка fetch_issue); файла нет — цепочка прежняя.
+COMPLEXITY_ARGS=()
+if [[ "${HARNESS_COMPLEXITY_GRADING:-0}" == "1" && -f "${OUT}/complexity.json" ]]; then
+    COMPLEXITY_LEVEL="$(python3 -c "import json,sys
+try:
+    print(json.load(open(sys.argv[1], encoding='utf-8')).get('level', ''))
+except (OSError, ValueError):
+    print('')" "$OUT/complexity.json" 2>/dev/null || true)"
+    if [[ -n "${COMPLEXITY_LEVEL}" ]]; then
+        COMPLEXITY_ARGS+=(--complexity "${COMPLEXITY_LEVEL}")
+        echo "[run_agent] complexity grading on: level ${COMPLEXITY_LEVEL}"
+    fi
+fi
+
 # Monitor стартует до run_chain и иначе может выйти на свежем runner, где
 # workspace ещё не создан. run_chain позже безопасно пересоздаст этот путь.
 mkdir -p "${WORKSPACE}" "${OUT}"
@@ -73,6 +90,7 @@ python3 "${SCRIPT_DIR}/run_chain.py" \
   --base-sha "${BASE_SHA}" \
   --image "${HERMES_IMAGE:-nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f}" \
   --disabled-routes "${DISABLED_ROUTES:-}" \
-  --verify-json "${VERIFY_JSON}"
+  --verify-json "${VERIFY_JSON}" \
+  "${COMPLEXITY_ARGS[@]}"
 
 # Monitor will be stopped by trap on EXIT
