@@ -74,11 +74,12 @@ concurrency:
   # N параллельных прогонов, по одному на ключ. Ручные запуски без slot
   # работают как раньше (группа per-issue). GitHub expressions не умеют
   # арифметику (%), поэтому job рассчитывает слот в шаге Resolve key slot.
-  # P2.2: per-issue, а не per-target — задачи разных issue одного target
-  # стартуют одновременно; две итерации одной issue — никогда.
-  # Слот ключа считается в шаге Resolve key slot (bash: ISSUE % SLOTS),
-  # потому что GitHub Actions НЕ поддерживает оператор % в expressions.
-  group: work-agent-${{ inputs.target }}-${{ inputs.issue }}
+  # P5.1: прогоны, dispatch'нутые core, идут в группу work-agent-slot-K
+  # (K = inputs.key_slot, 1..N, по одному прогону на слот) — итого не более
+  # N параллельных прогонов, по одному на ключ. Ручные запуски без slot
+  # работают как раньше (группа per-issue). GitHub expressions не умеют
+  # арифметику (%), поэтому job рассчитывает слот в шаге Resolve key slot.
+  group: ${{ inputs.key_slot && format('work-agent-slot-{0}', inputs.key_slot) || format('work-agent-{0}-{1}', inputs.target, inputs.issue) }}
   cancel-in-progress: false
 
 jobs:

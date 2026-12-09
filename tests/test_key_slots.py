@@ -173,13 +173,15 @@ class WorkflowSlotExpressionTest(unittest.TestCase):
         self.assertEqual(slot["default"], "")
         self.assertFalse(slot["required"])
 
-    def test_concurrency_group_is_per_issue_with_bash_slot(self) -> None:
-        # P5.1: GitHub не поддерживает % в expressions — слот считается в
-        # bash-шаге Resolve key slot, а concurrency группа остаётся per-issue
-        # (P2.2). Группа арифметики не содержит.
+    def test_concurrency_group_is_slot_based(self) -> None:
+        # P5.1: прогоны от core/dispatch попадают в группу слота (1 прогон
+        # на слот → не больше N параллельных); ручные запуски без slot —
+        # в прежнюю per-issue группу. % в GitHub expressions не работает,
+        # поэтому сама группа арифметики не содержит.
         group = self.doc["concurrency"]["group"]
-        self.assertIn("work-agent-${{ inputs.target }}-${{ inputs.issue }}", group)
-        self.assertNotIn("%", group)
+        self.assertIn("work-agent-slot-", group)
+        self.assertIn("inputs.key_slot", group)
+        self.assertIn("format('work-agent-{0}-{1}', inputs.target, inputs.issue)", group)
         self.assertEqual(self.doc["concurrency"]["cancel-in-progress"], False)
         steps = self.doc["jobs"]["agent"]["steps"]
         slot_step = next(s for s in steps if s.get("name") == "Resolve key slot")
