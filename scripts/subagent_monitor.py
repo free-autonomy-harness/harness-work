@@ -485,6 +485,9 @@ def main(argv: list[str] | None = None) -> int:
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"Error: cannot load subagent chain: {exc}", file=sys.stderr)
         return 1
+    # Полная цепочка — allow-list для ролевых вызовов: сужение через --model
+    # не должно ломать вызов по тегу роли.
+    allowed_models = list(chain_models)
     if args.model:
         if args.model not in chain_models:
             print(f"Error: --model is not in chain: {args.model}", file=sys.stderr)
@@ -494,6 +497,7 @@ def main(argv: list[str] | None = None) -> int:
         workspace=workspace,
         api_key=args.api_key,
         models=chain_models,
+        allowed_models=allowed_models,
         poll_interval=args.poll_interval,
         default_timeout=args.timeout or None,
         stats_file=Path(args.stats_file).resolve() if args.stats_file else None,
