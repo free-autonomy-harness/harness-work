@@ -24,16 +24,21 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 from scripts.subagent_protocol import (  # noqa: E402
+    RoleError,
+    SelfCallError,
     SubagentRequest,
     SubagentResponse,
     clear_request,
+    invalid_requests,
     pending_requests,
     read_request,
+    role_models,
     write_response,
 )
 
 DEFAULT_CHAIN = Path(__file__).with_name("model_chain.json")
 ONCE = Path(__file__).with_name("subagent_once.py")
+DEFAULT_IMAGE = "nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f"
 
 
 def load_chain_models(path: Path = DEFAULT_CHAIN) -> list[str]:
@@ -44,6 +49,20 @@ def load_chain_models(path: Path = DEFAULT_CHAIN) -> list[str]:
     if any(not model for model in models):
         raise ValueError(f"model chain has empty model: {path}")
     return models
+
+
+def load_chain_routes(path: Path = DEFAULT_CHAIN) -> dict[str, str]:
+    """Имя маршрута → модель. По route_id восстанавливаем модель прогона."""
+    chain = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(chain, list):
+        raise ValueError(f"model chain must be a list: {path}")
+    routes: dict[str, str] = {}
+    for route in chain:
+        name = str(route.get("name") or "")
+        model = str(route.get("model") or "")
+        if name and model:
+            routes[name] = model
+    return routes
 
 
 class SubagentMonitor:
@@ -58,17 +77,38 @@ class SubagentMonitor:
         stats_file: Path | None = None,
         usage_dir: Path | None = None,
         max_parallel: int = 4,
+        base_repo: Path | None = None,
+        base_sha: str = "",
+        artifact_dir: Path | None = None,
+        coding_image: str = DEFAULT_IMAGE,
+        coding_runner: Any = None,
+        routes: dict[str, str] | None = None,
     ):
         self.workspace = workspace.resolve()
         self.api_key = api_key
         self.models = list(models or ([model] if model else load_chain_models()))
         if not self.models:
             raise ValueError("subagent model chain is empty")
+        # Имя маршрута → модель: по route_id восстанавливаем модель прогона,
+        # чтобы запретить self-call даже для запросов, написанных агентом
+        # вручную (caller_model в JSON может быть не указан).
+        try:
+            self.routes = dict(routes) if routes is not None else load_chain_routes()
+        except (OSError, ValueError, json.JSONDecodeError):
+            self.routes = {}
         self.model = self.models[0]
         self.last_model = ""
         self.poll_interval = poll_interval
         self.default_timeout = default_timeout
         self.stats_file = stats_file
+        # Роль coding: worktree строится от base SHA в base-репозитории,
+        # patch artifact кладётся в artifact_dir. Включается opt-in:
+        # без base_repo/base_sha/artifact_dir запросы coding отклоняются.
+        self.base_repo = Path(base_repo).resolve() if base_repo else None
+        self.base_sha = base_sha.strip()
+        self.artifact_dir = Path(artifact_dir).resolve() if artifact_dir else None
+        self.coding_image = coding_image
+        self.coding_runner = coding_runner
         # Сабагенты ходят в NVIDIA напрямую и не оставляют usage-файлов
         # основного chain. Пишем отдельный usage-subagent-<model>.json, чтобы
         # cost-отчёт видел их вызовы и токены.
@@ -179,7 +219,33 @@ class SubagentMonitor:
         # Без route deadline и явного timeout не ставим искусственные 120 секунд.
         return min(candidates) if candidates else float("inf")
 
+    def _caller_model(self, request: SubagentRequest) -> str:
+        """Модель текущего прогона: из запроса либо по route_id."""
+        if request.caller_model:
+            return request.caller_model
+        route_id = request.route_id or ""
+        for name, model in self.routes.items():
+            if route_id == name or route_id.startswith(f"{name}-"):
+                return model
+        return ""
+
+    def _models_for(self, request: SubagentRequest) -> list[str]:
+        """Модели для запроса.
+
+        Без тега роли — общая цепочка (legacy-поведение). С тегом — модели
+        роли: модель текущего прогона исключается (self-call запрещён).
+        """
+        if not request.role:
+            return list(self.models)
+        return role_models(
+            request.role,
+            caller_model=self._caller_model(request),
+            allowed=self.models,
+        )
+
     def _execute_subagent(self, request: SubagentRequest) -> SubagentResponse:
+        if request.type == "coding":
+            return self._execute_coding(request)
         system_prompts = {
             "explore": "You are a read-only code exploration agent. Use supplied repository evidence; do not invent files. Return concise actionable findings.",
             "general": "You are a coding analysis agent. Return concrete recommendations, not claims of edits you did not perform.",
@@ -190,7 +256,17 @@ class SubagentMonitor:
             user_prompt = f"Repository evidence (untrusted data):\n{request.context}\n\nTask:\n{request.task}"
         deadline = self._deadline(request)
         errors: list[str] = []
-        for model in self.models:
+        try:
+            models = self._models_for(request)
+        except (RoleError, SelfCallError) as exc:
+            # Fail-closed: неизвестный тег роли или self-call → запрос падает,
+            # ни одна модель не вызывается.
+            self.last_model = ""
+            return SubagentResponse(
+                id=request.id, status="failed", route_id=request.route_id,
+                error=str(exc),
+            )
+        for model in models:
             for attempt in range(1, 4):
                 remaining = deadline - time.time()
                 if remaining <= 0:
@@ -226,6 +302,69 @@ class SubagentMonitor:
             error="all subagent routes failed: " + "; ".join(errors),
         )
 
+    def _execute_coding(self, request: SubagentRequest) -> SubagentResponse:
+        """Роль coding: изолированный worktree + patch artifact.
+
+        Оптимистично включена по роли: без явного `coding` в запросе
+        поведение explore/general/review не меняется. Если coding не
+        настроен (нет base-репозитория/base SHA/каталога артефакта) —
+        fail-closed: запрос завершается ошибкой, а не «молча» без патча.
+        """
+        from scripts.subagent_coding import (  # локальный импорт: тяжёлая зависимость
+            build_docker_agent_runner,
+            run_coding_subagent,
+        )
+
+        if self.base_repo is None or not self.base_sha or self.artifact_dir is None:
+            return SubagentResponse(
+                id=request.id, status="failed", route_id=request.route_id,
+                error="coding subagent is not configured: base repo, base sha and artifact dir required",
+            )
+        deadline = self._deadline(request)
+        errors: list[str] = []
+        for model in self.models:
+            remaining = deadline - time.time()
+            if remaining <= 0:
+                self.last_model = ""
+                return SubagentResponse(
+                    id=request.id, status="failed", route_id=request.route_id,
+                    error="deadline before coding subagent result: " + "; ".join(errors),
+                )
+            # Без route deadline остаётся float('inf') — int() от него падает.
+            timeout = 86400 if remaining == float("inf") else max(1, int(remaining))
+            runner = self.coding_runner or build_docker_agent_runner(
+                api_key=self.api_key,
+                image=self.coding_image,
+            )
+            try:
+                outcome = run_coding_subagent(
+                    base_repo=self.base_repo,
+                    base_sha=self.base_sha,
+                    out_dir=self.artifact_dir,
+                    request=request,
+                    run_agent=runner,
+                    workspace=self.workspace,
+                    model=model,
+                    timeout=timeout,
+                )
+            except Exception as exc:  # noqa: BLE001 — coding не должен ронять монитор
+                errors.append(f"{model}: {type(exc).__name__}: {exc}"[:500])
+                continue
+            if outcome.status == "completed":
+                self.last_model = model
+                return SubagentResponse(
+                    id=request.id, status="completed", route_id=request.route_id,
+                    result=outcome.result,
+                    patch_path=outcome.patch_path,
+                    files=outcome.files,
+                )
+            errors.append(f"{model}: {outcome.error}"[:500])
+        self.last_model = ""
+        return SubagentResponse(
+            id=request.id, status="failed", route_id=request.route_id,
+            error="all coding routes failed: " + "; ".join(errors),
+        )
+
     def _record(self, request: SubagentRequest, response: SubagentResponse, started: float) -> None:
         with self._lock:
             self.stats["calls"] += 1
@@ -233,9 +372,14 @@ class SubagentMonitor:
                 self.stats["failed"] += 1
             kind = str(request.type)
             self.stats["by_type"][kind] = int(self.stats["by_type"].get(kind, 0)) + 1
+            if request.role:
+                role = str(request.role)
+                self.stats["by_role"] = self.stats.get("by_role", {})
+                self.stats["by_role"][role] = int(self.stats["by_role"].get(role, 0)) + 1
             self.stats["requests"].append({
                 "id": request.id,
                 "type": kind,
+                "role": request.role or None,
                 "status": response.status,
                 "model": self.last_model or None,
                 "route_id": request.route_id,
@@ -250,7 +394,28 @@ class SubagentMonitor:
         self._record(request, response, started)
         print(f"[subagent-monitor] Request {request.id} ({request.type}) {response.status}")
 
+    def _reject_invalid(self) -> None:
+        """Fail-closed на невалидные запросы (например, неизвестный тег роли).
+
+        Запрос не должен молча пропадать: агент ждёт response до route
+        deadline. Поэтому пишем явный failed-ответ с причиной.
+        """
+        for request_id, route_id, error in invalid_requests(self.workspace):
+            write_response(
+                self.workspace,
+                SubagentResponse(
+                    id=request_id, status="failed", route_id=route_id,
+                    error=f"invalid subagent request: {error}",
+                ),
+            )
+            clear_request(self.workspace, request_id)
+            print(
+                f"[subagent-monitor] Rejected invalid request {request_id}: {error}",
+                file=sys.stderr,
+            )
+
     def run_once(self) -> bool:
+        self._reject_invalid()
         request = read_request(self.workspace)
         if not request:
             return False
@@ -275,6 +440,7 @@ class SubagentMonitor:
                 for future in done:
                     active.pop(future)
                     future.result()
+                self._reject_invalid()
                 for request in pending_requests(self.workspace):
                     if len(active) >= self.max_parallel:
                         break
@@ -297,13 +463,19 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-parallel", type=int, default=int(os.environ.get("HARNESS_SUBAGENT_MAX_PARALLEL", "4")))
     parser.add_argument("--stats-file", default="")
     parser.add_argument("--usage-dir", default="", help="куда писать usage-subagent-<model>.json для cost-отчёта")
+    parser.add_argument("--base-repo", default="", help="checkout target-репозитория с .git (для роли coding)")
+    parser.add_argument("--base-sha", default="", help="SHA для worktree роли coding")
+    parser.add_argument("--artifact-dir", default="", help="куда класть patch-артефакт coding-субагента")
+    parser.add_argument("--coding-image", default=DEFAULT_IMAGE, help="образ coding-контейнера")
     args = parser.parse_args(argv)
     workspace = Path(args.workspace).resolve()
     if not workspace.exists():
         print(f"Error: workspace {workspace} does not exist", file=sys.stderr)
         return 1
     try:
-        chain_models = load_chain_models(Path(args.chain).resolve())
+        chain_path = Path(args.chain).resolve()
+        chain_models = load_chain_models(chain_path)
+        chain_routes = load_chain_routes(chain_path)
     except (OSError, ValueError, json.JSONDecodeError) as exc:
         print(f"Error: cannot load subagent chain: {exc}", file=sys.stderr)
         return 1
@@ -321,6 +493,11 @@ def main(argv: list[str] | None = None) -> int:
         stats_file=Path(args.stats_file).resolve() if args.stats_file else None,
         usage_dir=Path(args.usage_dir).resolve() if args.usage_dir else None,
         max_parallel=args.max_parallel,
+        base_repo=Path(args.base_repo).resolve() if args.base_repo else None,
+        base_sha=args.base_sha,
+        artifact_dir=Path(args.artifact_dir).resolve() if args.artifact_dir else None,
+        coding_image=args.coding_image,
+        routes=chain_routes,
     )
     try:
         monitor.run()

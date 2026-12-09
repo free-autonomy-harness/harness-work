@@ -42,15 +42,33 @@ on:
           - playbook
           - retrieved
         default: shadow
+      en_prompt_ru_response:
+        description: "P5.5 A/B: English instructions, Russian answer (off = baseline)"
+        required: false
+        type: choice
+        options:
+          - "off"
+          - "on"
+        default: "off"
+      key_slot:
+        description: "P5.1: слот ключа 1..N (пусто = авто: issue % HARNESS_KEY_SLOTS, 0 → N). Обычно проставляет core/dispatch"
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
   actions: read
 
 concurrency:
-  # P2.2: per-issue, а не per-target — задачи разных issue одного target
-  # стартуют одновременно; две итерации одной issue — никогда.
-  group: work-agent-${{ inputs.target }}-${{ inputs.issue }}
+  # P5.1: N слотов по числу ключей (vars.HARNESS_KEY_SLOTS, default 1).
+  # Один ключ = один раннер: группа work-agent-slot-K пропускает не больше
+  # одного прогона, т.е. не больше N параллельных прогонов всего.
+  # Распределение issue→slot детерминированно: slot = issue % N (0 → N),
+  # поэтому разные issue уходят на разные ключи. При N=1 поведение как раньше:
+  # один слот, один прогон за раз. Две итерации одной issue всегда
+  # попадают в один слот и не пересекаются.
+  group: work-agent-slot-${{ inputs.key_slot || ((fromJSON(inputs.issue) % (vars.HARNESS_KEY_SLOTS || 1)) || (vars.HARNESS_KEY_SLOTS || 1)) }}
   cancel-in-progress: false
 
 jobs:
@@ -126,6 +144,9 @@ jobs:
           # P1.3: ручной A/B-запуск выбирает режим; core/dispatch не передаёт
           # input, поэтому обычная очередь остаётся в безопасном shadow.
           HARNESS_MEMORY_MODE: ${{ inputs.memory_mode || 'shadow' }}
+          # P5.5: английский промпт / русский ответ. По умолчанию off — обычная
+          # очередь и baseline-промпт не меняются (байт-в-байт).
+          EN_PROMPT_RU_RESPONSE: ${{ inputs.en_prompt_ru_response == 'on' && '1' || '0' }}
         run: |
           case "$HARNESS_MEMORY_MODE" in
             baseline)
@@ -181,7 +202,13 @@ jobs:
 
       - name: Run Hermes model chain
         env:
-          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          # P5.1: прогон видит только свой ключ. Слот = inputs.key_slot
+          # (core/dispatch) или авто: issue % HARNESS_KEY_SLOTS (0 → N).
+          # Остальные NVIDIA_API_KEY_* в job не попадают; если нумерованного
+          # секрета нет — fallback на одиночный NVIDIA_API_KEY.
+          NVIDIA_API_KEY: ${{ secrets[format('NVIDIA_API_KEY_{0}', inputs.key_slot || ((fromJSON(inputs.issue) % (vars.HARNESS_KEY_SLOTS || 1)) || (vars.HARNESS_KEY_SLOTS || 1)))] || secrets.NVIDIA_API_KEY }}
+          HARNESS_KEY_SLOT: ${{ inputs.key_slot || ((fromJSON(inputs.issue) % (vars.HARNESS_KEY_SLOTS || 1)) || (vars.HARNESS_KEY_SLOTS || 1)) }}
+          HARNESS_KEY_SLOTS: ${{ vars.HARNESS_KEY_SLOTS || '1' }}
           HERMES_IMAGE: ${{ vars.HERMES_IMAGE || 'nousresearch/hermes-agent@sha256:ef0650d523ee1b5ab32c779acabc446d9936869a9932591553688a62bcf0c42f' }}
           # Прямо не используется, если в chain задан timeout_seconds, но
           # остаётся запасным значением для маршрута без таймаута.
@@ -200,7 +227,11 @@ jobs:
           ISSUE: ${{ inputs.issue }}
           BASE_SHA: ${{ inputs.base_sha }}
           VERIFY_JSON: ${{ inputs.verify_json }}
+          # P5.5: хендофф между маршрутами — часть инструкций, поэтому язык
+          # хендоффа должен совпадать с языком промпта.
+          EN_PROMPT_RU_RESPONSE: ${{ inputs.en_prompt_ru_response == 'on' && '1' || '0' }}
         run: |
+          echo "key slot: ${HARNESS_KEY_SLOT} (issue ${ISSUE})"
           bash work/scripts/run_agent.sh \
             "$PWD/target" \
             "$PWD/workspace" \

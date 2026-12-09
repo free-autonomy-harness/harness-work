@@ -6,32 +6,146 @@ import json
 import os
 import re
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Literal, Optional
 
 QUEUE_DIR = ".harness-subagents"
 ID_PATTERN = re.compile(r"req-[A-Za-z0-9-]{1,64}")
 
+# --- Роли субагентов (P5.3) -----------------------------------------------
+# Явный список моделей, которые агент может звать субагентами, с тегами
+# ролей. Валидны ТОЛЬКО эти теги: неизвестный тег — fail-closed (ValueError),
+# модель по нему не подбирается и запрос не уходит провайдеру.
+ROLE_MODELS: dict[str, str] = {
+    "docs": "mistralai/mistral-large-4-1t-a52b",
+    "simple": "nvidia/nemotron-3.5-super-vl-120b-a12b",
+    "code": "minimaxai/minimax-m3.1-flash",
+    "review": "thinkingmachines/inkling-2-small",
+}
+# Резервные модели роли: берутся, когда основная модель роли совпала с
+# моделью текущего прогона (сам себя дёргать нельзя) или основная упала.
+ROLE_FALLBACKS: dict[str, tuple[str, ...]] = {
+    "docs": ("thinkingmachines/inkling-2-small",),
+    "simple": ("minimaxai/minimax-m3.1-flash",),
+    "code": ("thinkingmachines/inkling-2-small",),
+    "review": ("minimaxai/minimax-m3.1-flash",),
+}
+VALID_ROLES: tuple[str, ...] = tuple(sorted(ROLE_MODELS))
+
+
+class RoleError(ValueError):
+    """Неизвестный тег роли: подбирать модель по нему нельзя (fail-closed)."""
+
+
+class SelfCallError(ValueError):
+    """Роль указывает только на модель текущего прогона — self-call запрещён."""
+
+
+def validate_role(role: str) -> str:
+    """Проверить тег роли. Пустая строка — legacy-вызов без тега (общая цепочка)."""
+    if not isinstance(role, str):
+        raise RoleError(f"role must be string: {role!r}")
+    if not role:
+        return ""
+    if role not in ROLE_MODELS:
+        raise RoleError(f"Unknown role tag: {role!r}. Allowed: {list(VALID_ROLES)}")
+    return role
+
+
+def roles_prompt() -> str:
+    """Список ролей для prompt'а агента (тег → модель)."""
+    return "\n".join(f"- `{tag}` → `{model}`" for tag, model in ROLE_MODELS.items())
+
+
+def role_models(role: str, caller_model: str = "", allowed: object = ()) -> list[str]:
+    """Модели для вызова по тегу роли (НЕ общая цепочка).
+
+    Основная модель роли — из ROLE_MODELS. Если она совпадает с моделью
+    текущего прогона, self-call запрещён: берётся резерв роли. Если и резерв
+    совпадает (или резервов нет) — SelfCallError (fail-closed).
+
+    `allowed` — модели, которые харнес вообще готов звать (обычно цепочка):
+    роль не может вывести вызов за этот allow-list.
+    """
+    validate_role(role)
+    if not role:
+        raise RoleError("empty role has no models: use the default chain instead")
+    primary = ROLE_MODELS[role]
+    fallbacks = [model for model in ROLE_FALLBACKS.get(role, ()) if model != primary]
+    if caller_model and primary == caller_model:
+        candidates = [model for model in fallbacks if model != caller_model]
+        if not candidates:
+            raise SelfCallError(
+                f"role {role!r} maps only to the current model {caller_model!r}: self-call forbidden"
+            )
+    else:
+        candidates = [primary, *fallbacks]
+    if allowed:
+        allowed_set = set(allowed)  # type: ignore[arg-type]
+        restricted = [model for model in candidates if model in allowed_set]
+        if not restricted:
+            raise RoleError(
+                f"role {role!r} has no allowed model (allowed: {sorted(allowed_set)})"
+            )
+        candidates = restricted
+    return candidates
+
+
+def call_subagent(
+    role: str,
+    task: str,
+    context: str = "",
+    timeout: int | None = None,
+    *,
+    type_: str = "general",
+    caller_model: str = "",
+    route_id: str = "",
+    deadline_epoch: float | None = None,
+) -> "SubagentRequest":
+    """Создать запрос субагента по роли (тег).
+
+    Модель выбирается по тегу, а не по общей цепочке: это делает монитор
+    (`subagent_monitor.py`). Пустая роль — legacy-поведение (общая цепочка).
+    Неизвестный тег — fail-closed (RoleError), запрос не создаётся.
+    """
+    validate_role(role)
+    return SubagentRequest.create(
+        type_,  # type: ignore[arg-type]
+        task,
+        context=context,
+        timeout_seconds=timeout,
+        route_id=route_id,
+        deadline_epoch=deadline_epoch,
+        role=role,
+        caller_model=caller_model,
+    )
+
 
 @dataclass
 class SubagentRequest:
     id: str
-    type: Literal["explore", "general", "review"]
+    type: Literal["explore", "general", "review", "coding"]
     task: str
     context: str = ""
     timeout_seconds: int | None = None
     route_id: str = ""
     deadline_epoch: float | None = None
+    # Роль (тег) — опционально. Пусто = legacy-поведение (общая цепочка).
+    role: str = ""
+    # Модель текущего прогона: нужна, чтобы запретить self-call.
+    caller_model: str = ""
 
     @staticmethod
     def create(
-        type_: Literal["explore", "general", "review"],
+        type_: Literal["explore", "general", "review", "coding"],
         task: str,
         context: str = "",
         timeout_seconds: int | None = None,
         route_id: str = "",
         deadline_epoch: float | None = None,
+        role: str = "",
+        caller_model: str = "",
     ) -> "SubagentRequest":
         return SubagentRequest(
             id=f"req-{uuid.uuid4().hex[:12]}",
@@ -41,6 +155,8 @@ class SubagentRequest:
             timeout_seconds=timeout_seconds,
             route_id=route_id,
             deadline_epoch=deadline_epoch,
+            role=validate_role(role),
+            caller_model=caller_model if isinstance(caller_model, str) else "",
         )
 
     def to_json(self) -> str:
@@ -54,6 +170,10 @@ class SubagentResponse:
     result: str = ""
     error: Optional[str] = None
     route_id: str = ""
+    # Роль coding: путь к patch-артефакту и список изменённых файлов.
+    # Для read-only ролей остаются пустыми.
+    patch_path: str = ""
+    files: list[str] = field(default_factory=list)
 
     def to_json(self) -> str:
         return json.dumps(asdict(self), ensure_ascii=False)
@@ -61,9 +181,12 @@ class SubagentResponse:
     @staticmethod
     def from_json(data: str) -> "SubagentResponse":
         d = json.loads(data)
+        files = d.get("files") or []
         return SubagentResponse(
             id=d["id"], status=d["status"], result=d.get("result", ""),
             error=d.get("error"), route_id=d.get("route_id", ""),
+            patch_path=str(d.get("patch_path") or ""),
+            files=[str(f) for f in files] if isinstance(files, list) else [],
         )
 
 
@@ -80,8 +203,8 @@ def _validate_request(d: dict) -> SubagentRequest:
         if field not in d:
             raise ValueError(f"Missing required field: {field}")
     _validate_id(d["id"])
-    if d["type"] not in ("explore", "general", "review"):
-        raise ValueError("Invalid type: explore, general or review required")
+    if d["type"] not in ("explore", "general", "review", "coding"):
+        raise ValueError("Invalid type: explore, general, review or coding required")
     if not isinstance(d["task"], str) or not d["task"].strip():
         raise ValueError("task must be non-empty string")
     context = d.get("context", "")
@@ -93,10 +216,19 @@ def _validate_request(d: dict) -> SubagentRequest:
     deadline = d.get("deadline_epoch")
     if deadline is not None and not isinstance(deadline, (int, float)):
         raise ValueError("deadline_epoch must be number or null")
+    role = d.get("role", "") or ""
+    if not isinstance(role, str):
+        raise ValueError("role must be string")
+    # Неизвестный тег — fail-closed: запрос с ним невалиден и не уйдёт
+    # провайдеру (никакой «первой доступной модели» вместо роли).
+    validate_role(role)
+    caller_model = d.get("caller_model", "") or ""
+    if not isinstance(caller_model, str):
+        raise ValueError("caller_model must be string")
     return SubagentRequest(
         id=d["id"], type=d["type"], task=d["task"], context=context,
         timeout_seconds=timeout, route_id=str(d.get("route_id") or ""),
-        deadline_epoch=deadline,
+        deadline_epoch=deadline, role=role, caller_model=caller_model,
     )
 
 
@@ -113,9 +245,16 @@ def _validate_response(d: dict) -> SubagentResponse:
     error = d.get("error")
     if not isinstance(result, str) or (error is not None and not isinstance(error, str)):
         raise ValueError("invalid response result/error")
+    patch_path = d.get("patch_path", "")
+    if not isinstance(patch_path, str):
+        raise ValueError("invalid response patch_path")
+    files = d.get("files", [])
+    if not isinstance(files, list) or not all(isinstance(f, str) for f in files):
+        raise ValueError("invalid response files")
     return SubagentResponse(
         id=d["id"], status=d["status"], result=result, error=error,
         route_id=str(d.get("route_id") or ""),
+        patch_path=patch_path, files=list(files),
     )
 
 
@@ -126,6 +265,29 @@ def validate_request(d: dict) -> None:
 
 def validate_response(d: dict) -> None:
     _validate_response(d)
+
+
+def invalid_requests(workspace: Path) -> list[tuple[str, str, str]]:
+    """Запросы, не прошедшие валидацию: (id, route_id, ошибка).
+
+    Используется монитором, чтобы fail-closed запрос (например, с неизвестным
+    тегом роли) не молчал, а получил явный failed-ответ.
+    """
+    root = _queue(workspace)
+    if not root.exists():
+        return []
+    broken: list[tuple[str, str, str]] = []
+    for path in sorted(root.glob("req-*/request.json")):
+        request_id = path.parent.name
+        route_id = ""
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                route_id = str(raw.get("route_id") or "")
+            _validate_request(raw)
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            broken.append((request_id, route_id, str(exc)))
+    return broken
 
 
 def _queue(workspace: Path) -> Path:
@@ -213,10 +375,24 @@ import json, os, time, uuid
 from pathlib import Path
 WS = Path(os.environ.get("HARNESS_WORKSPACE", "/workspace"))
 QUEUE = WS / ".harness-subagents"
+# Валидные теги ролей (P5.3). Неизвестный тег — fail-closed: запрос не
+# создаётся, наружу уходит ошибка, а не «первая доступная модель».
+ROLES = __ROLES__
+VALID_ROLES = set(ROLES)
 
-def call_subagent(type_, task, context="", timeout=None):
+def call_subagent(role, task, context="", timeout=None):
+    """Вызвать субагента по роли.
+
+    role — тег роли ("docs"/"simple"/"code"/"review") или "" (legacy: общая
+    цепочка моделей). Модель выбирает харнес по тегу; сам текущий агент
+    (caller_model) вызываться не может — это запрещено.
+    """
+    if role and role not in VALID_ROLES:
+        return {"status": "failed", "id": "",
+                "error": "unknown role tag: %s (allowed: %s)" % (role, sorted(VALID_ROLES))}
     req_id = f"req-{uuid.uuid4().hex[:12]}"
     route_id = os.environ.get("HARNESS_ROUTE_ID", "")
+    caller_model = os.environ.get("HARNESS_ROUTE_MODEL", "")
     raw_deadline = os.environ.get("HARNESS_ROUTE_DEADLINE")
     deadline = float(raw_deadline) if raw_deadline else None
     if deadline and timeout is not None:
@@ -225,9 +401,10 @@ def call_subagent(type_, task, context="", timeout=None):
         deadline = time.time() + timeout
     folder = QUEUE / req_id
     folder.mkdir(parents=True, exist_ok=True)
-    payload = {"id": req_id, "type": type_, "task": task, "context": context,
+    payload = {"id": req_id, "type": "general", "task": task, "context": context,
                "timeout_seconds": timeout, "route_id": route_id,
-               "deadline_epoch": deadline}
+               "deadline_epoch": deadline, "role": role,
+               "caller_model": caller_model}
     tmp = folder / "request.tmp"
     tmp.write_text(json.dumps(payload) + "\n")
     os.replace(tmp, folder / "request.json")
@@ -241,4 +418,4 @@ def call_subagent(type_, task, context="", timeout=None):
         time.sleep(0.5)
     return {"id": req_id, "route_id": route_id, "status": "failed",
             "error": "deadline waiting for subagent response"}
-'''
+'''.replace("__ROLES__", json.dumps(ROLE_MODELS, ensure_ascii=False))

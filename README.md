@@ -22,7 +22,9 @@ Hermes worker: получает issue, запускает модель, отда
 
 ## Диагностика и секреты
 
-- Все пять маршрутов используют один секрет `NVIDIA_API_KEY` (`key_env` в `model_chain.json`). Ключ передаётся только в контейнер своего маршрута через env-file `0600`; файл удаляется после вызова.
+- По умолчанию все пять маршрутов используют один секрет `NVIDIA_API_KEY` (`key_env` в `model_chain.json`). Ключ передаётся только в контейнер своего маршрута через env-file `0600`; файл удаляется после вызова.
+- **P5.1 — несколько ключей.** На каждый ключ заводится секрет `NVIDIA_API_KEY_1..N` (в `harness-work`, org-secret или repo secret), в обоих репозиториях ставится variable `HARNESS_KEY_SLOTS=N` (по умолчанию `1`). Прогон получает ровно один ключ на весь прогон; ключ выбирается детерминированно: `slot = issue % N` (0 → N), поэтому разные issue уходят на разные ключи, а повтор той же issue — на тот же. `core/dispatch` передаёт `key_slot` в `work / agent` и не запускает больше N прогонов одновременно; в `agent.yml` concurrency-группа `work-agent-slot-K` пропускает не больше одного прогона на слот (итого ≤ N параллельных). Одиночная переменная `NVIDIA_API_KEY` без нумерованных секретов — старое поведение, один слот. Если нумерованного секрета для слота нет, job падает обратно на одиночный `NVIDIA_API_KEY`. Ключи друг друга не видят: в env job попадает только ключ своего слота.
+- Для локальных прогонов `run_chain.py` сам выбирает ключ из `NVIDIA_API_KEY_1..N` по номеру issue (детерминированно); с одиночным `NVIDIA_API_KEY` поведение прежнее. Слот пишется в `meta.json` (`key_slot`) для диагностики.
 - `egress-allowlist.sh` не печатает полную команду Hermes и `-z <prompt>`: в egress-лог попадают только provider/model, число аргументов и имена флагов. Логи маршрутов и handoff проходят `redact`.
 - При ошибке `notify.py` читает `meta.attempts` и `usage-<route>.json`: route/model/kind, exit, duration, `failure`, `api_calls`, completed/failed/partial и `turn_exit_reason`. В progress/state попадает structured цепочка вида `kimi: HTTP 429 после 52 calls / 4223 s → mistral: success / 840 s`, а не сырой хвост stderr с возможным обрывком prompt. Старый или отсутствующий `meta.json` не роняет notify; `run_id`, `work_run_url` и `publish_run_url` всегда относятся к текущему run ledger.
 - `work / check-models` вызывает только быстрый `smoke_model.py --preflight` (API `2+2`, по умолчанию 300 с, override `HERMES_SMOKE_TIMEOUT_SECONDS`) и не проверяет file tools. Ручной `python3 scripts/smoke_model.py --route <route> --deep` запускает Hermes в Docker: модель читает `README.md`, создаёт `harness-smoke.txt`, читает его повторно, после чего host-side verify проверяет точный marker. Обычный запуск без `--preflight`/`--deep` остаётся коротким текстовым Hermes smoke.
@@ -69,6 +71,28 @@ Hermes worker: получает issue, запускает модель, отда
 - `HARNESS_MEMORY_STRICT=true` превращает битый snapshot/playbook в ошибку;
   без него используется fail-soft с причиной в `memory.json`.
 
+## P5.5: английский промпт, русский ответ
+
+- `scripts/prompt.en.md` — английская версия системного промпта: инструкции
+  агента на английском, требование отвечать **на русском** (финальный отчёт,
+  комментарии в issue, документация, поля `harness-state.json`). Тело issue
+  вставляется как есть: русский текст ишью — это данные, а не инструкции,
+  поэтому он не переводится.
+- Переключатель — env-флаг `EN_PROMPT_RU_RESPONSE` (default **off**). При off
+  используется прежний `scripts/prompt.md`, и baseline-промпт остаётся
+  байт-в-байт прежним (регрессия в `tests/test_en_prompt_ru_response.py`).
+  При on `fetch_issue.py` берёт соседний `*.en.md`; отсутствие EN-шаблона —
+  ошибка, а не тихий откат на RU.
+- Язык промпта распространяется на динамические куски: список моделей
+  (`known_models`), подсказки профилей verify (`verify_checks`), заголовок
+  секции playbook и хендофф между маршрутами (`run_chain.prompt_with_handoff`).
+- Ручной A/B (методика P1.3): у `work / agent` есть input
+  `en_prompt_ru_response` (`off`/`on`, default `off`). `core/dispatch` этот
+  input не передаёт, поэтому обычная очередь остаётся в baseline-режиме.
+- Отчёт прогона (`memory.json`) содержит `prompt_language` (`ru`/`en`) и
+  `en_prompt_ru_response` — по нему A/B-отчёт core может отличить EN-прогон
+  от RU-baseline.
+
 ## Тестирующий юзер и cost
 
 - `work / test-user` — отдельный vision-ревьюер живого проекта: скриншоты
@@ -84,6 +108,6 @@ Hermes worker: получает issue, запускает модель, отда
 bash tests/test_runner.sh
 ```
 
-Секрет: `NVIDIA_API_KEY`. Для self-hosted runner с цепочкой длиннее шести часов
+Секрет: `NVIDIA_API_KEY` (или набор `NVIDIA_API_KEY_1..N` + variable `HARNESS_KEY_SLOTS=N` — см. «Диагностика и секреты»). Для self-hosted runner с цепочкой длиннее шести часов
 можно задать repo variable `HARNESS_AGENT_TIMEOUT_MINUTES`; на GitHub-hosted
 `ubuntu-latest` один job всё равно ограничен 360 минутами.

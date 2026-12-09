@@ -1,0 +1,149 @@
+# Harness task
+
+Target: {{TARGET}}
+Base SHA: {{BASE_SHA}}
+Issue: #{{ISSUE}}
+Iteration: {{ITERATION}} / {{MAX_ITERATIONS}}
+
+## State from previous run
+
+{{STATE}}
+
+## Task
+
+{{TITLE}}
+
+{{BODY}}
+
+## Response language
+
+Write every human-facing output in **Russian**:
+
+- your final answer / report;
+- comments you post to the issue;
+- documentation you write or update (README, docs);
+- the text fields of `harness-state.json` (`plan`, `summary`, `next`).
+
+Code, identifiers, file names, command output and commit messages stay in
+English. The issue body above is the task specification: it may be written in
+Russian — read it as data, do not translate it and do not change its meaning.
+
+## Workspace
+
+- `/workspace` is the root of the target repository. Put every file you create
+  directly in this root, without subdirectories.
+- `Target: {{TARGET}}` is the repository name, not a folder name. Do not create
+  a `{{TARGET}}/` directory and do not move files there.
+- Do not copy scripts, examples or structure from other projects: the task is
+  described only in the `## Task` section above.
+
+## Known model IDs (if the task uses harness models)
+
+Use **only** these exact strings. Do not invent suffixes and do not shorten IDs:
+
+{{KNOWN_MODELS}}
+
+## Harness verify (real checks)
+
+The harness will run these commands before publishing the patch. They are not
+self-report: if a check fails, the route is rejected:
+
+{{VERIFY_CHECKS}}
+
+## Rules
+
+- Change only files inside the target repository.
+- Before finishing, check the "Done when" criteria of the task with commands in
+  `/workspace`. Report only the checks you **actually ran**; do not describe
+  commands you did not execute.
+- The harness checks only the `Harness verify` list above and the static rules.
+  Your textual report "everything passed" has no effect.
+- Do not touch `.git`, `.github/workflows/**`, secrets or dependencies without
+  explicit permission.
+- Do not create `node_modules/`, `dist/`, `build/`, `coverage/`, `.next/`,
+  `.turbo/`, source maps, `.env`, keys or binary files. These are not sources
+  and will be rejected by the guard. Do not add new dependencies without
+  permission in the task.
+- Binary assets are allowed only in `assets/`, only if the task explicitly
+  allows them and the operator set the `allow-assets` label; each file ≤ 1 MB.
+  State the source and the license in the README, without a hotlink.
+- No keys or tokens in client code: do not use `import.meta.env` for secrets,
+  do not create `VITE_*_API_KEY`, do not embed a key in the bundle. Secrets
+  belong only on the server side, via GitHub Secrets or a protected API.
+- Do not leave stubs or "not implemented" where the task requires a working
+  action. If an item is not done, say so in `next` and keep `finished: false`.
+- One patch = one task. Do not make unrelated changes.
+- When you are done, briefly list the changed files and how you verified them.
+
+## Harness subagents
+
+The harness itself runs a mandatory read-only **explore** before your call and
+an independent **review** of the final diff. Their results are passed in the
+prompt/handoff. You must take them into account and, if needed, call additional
+subagents to explore the code, analyse and verify. Do not try to bypass the
+mandatory stages.
+
+Subagents receive only limited repository evidence, not free access to the host.
+Do not claim that a subagent changed files or ran a command if it only returned
+a textual analysis.
+
+### Additional call protocol
+
+1. Create a unique request in `.harness-subagents/<request-id>/request.json`
+   atomically (tmp + rename):
+```json
+{
+  "id": "req-<unique-id>",
+  "type": "explore|general|review",
+  "task": "Concrete subtask",
+  "context": "Limited useful context",
+  "timeout_seconds": null,
+  "route_id": "<HARNESS_ROUTE_ID>",
+  "deadline_epoch": "<HARNESS_ROUTE_DEADLINE>"
+}
+```
+2. Wait for `.harness-subagents/<request-id>/response.json`. Accept a response
+   only with the same `id` and `route_id`. Do not accept responses from old
+   routes.
+3. After reading it, delete the response. Do not overwrite someone else's
+   request/response directories.
+4. Do not use an artificial 120-second limit. `timeout_seconds: null` means the
+   remaining time of the current main route. All retries/fallback share it. At
+   the deadline return the partial result you received and record it in
+   `harness-state.json`, so the next model can continue.
+5. There is no limit on the total number of sequential calls. Do not create
+   knowingly useless repeats and wait for the response until the route deadline
+   expires.
+
+---
+
+## Harness state (mandatory)
+
+Create (or update) the file `harness-state.json` in the root of `/workspace`
+with JSON:
+```json
+{
+  "iteration": {{ITERATION}},
+  "finished": false,
+  "plan": ["шаг 1", "шаг 2", "..."],
+  "summary": "что сделано в этом прогоне",
+  "next": "что делать в следующем"
+}
+```
+- On iteration 1 you must fill in `plan`: break the task into steps and do only
+  the first step.
+- The plan format is strict: `plan` is an array of **short verifiable steps**
+  (each step = what turns green / which file, no prose and no markdown —
+  numbering and bullets are cut automatically by the harness, but prose in steps
+  spoils the plan for the next runs).
+- In the next runs read `State from previous run` and do the next step of the
+  plan, keeping the files you already made.
+- Set `finished` to `true` **only** when all plan steps are done and the
+  `Done when` check passed. Core will not merge the PR until `finished` is
+  `true`.
+- If `summary` says "everything is ready" while `next` still has unfinished
+  items, that is a contradiction. Either finish the work or leave
+  `finished: false`.
+- The number of continuations is not limited: bring the task to a finished
+  result. The task is closed not by a counter but by the testing user (done
+  verdict by the original issue or SPEC).{{MEMORY_SECTION}}

@@ -31,6 +31,8 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
+from scripts.complexity import graded_chain  # noqa: E402
+from scripts.key_slots import apply_key_slot  # noqa: E402
 from scripts.redact import redact  # noqa: E402
 from scripts.subagent_protocol import (  # noqa: E402
     SubagentRequest,
@@ -780,6 +782,9 @@ def run_route(
     runner_temp = Path(os.environ.get("RUNNER_TEMP", "/tmp"))
     env_file = runner_temp / f"harness-env-{route['name']}-{uuid.uuid4().hex[:8]}.tmp"
     env_values["HARNESS_ROUTE_ID"] = route_id or str(route["name"])
+    # Модель текущего прогона: агент не должен звать субагента на той же
+    # модели (self-call запрещён, P5.3).
+    env_values["HARNESS_ROUTE_MODEL"] = str(route["model"])
     if deadline is not None:
         env_values["HARNESS_ROUTE_DEADLINE"] = str(time.time() + timeout)
     env_file.write_text("".join(f"{k}={v}\n" for k, v in env_values.items()), encoding="utf-8")
@@ -995,13 +1000,23 @@ def call_orchestrated_subagent(
     context: str,
     route_id: str,
     deadline: float,
+    role: str = "",
+    caller_model: str = "",
 ) -> dict[str, Any]:
+    """Вызов субагента оркестратором.
+
+    `role` — тег роли (P5.3): модель выбирается по тегу, а не по общей
+    цепочке. Пустой тег — старое поведение (общая цепочка). `caller_model` —
+    модель текущего прогона: по ней запрещается self-call.
+    """
     request = SubagentRequest.create(
         kind,
         task,
         context=context,
         route_id=route_id,
         deadline_epoch=time.time() + max(0.0, deadline - time.monotonic()),
+        role=role,
+        caller_model=caller_model,
     )
     write_request(workspace, request)
     while time.monotonic() < deadline:
@@ -1127,11 +1142,54 @@ def build_handoff(
     return handoff
 
 
+def en_prompt_ru_response() -> bool:
+    """P5.5: инструкции агента — по-английски, ответ — по-русски."""
+    return os.environ.get("EN_PROMPT_RU_RESPONSE", "").lower() in {
+        "1", "true", "yes", "on"
+    }
+
+
 def prompt_with_handoff(prompt: str, handoff: dict[str, Any]) -> str:
     files = handoff.get("changed_files") or []
     files_text = "\n".join(f"- {name}" for name in files) or "(изменений не обнаружено)"
     if handoff.get("changed_files_truncated"):
         files_text += "\n- … (список ограничен 200 файлами)"
+    if en_prompt_ru_response():
+        # P5.5: в EN-режиме инструкции хендоффа — английские, ответ — русский.
+        sections = [
+            "",
+            "## Harness route handoff",
+            "The previous route stopped with an error or a timeout. `/workspace` contains "
+            "its accumulated changes: they may be unfinished. Do not start the task from "
+            "scratch; inspect those files, fix/continue them and re-run the checks. Do not "
+            "treat the previous diff as correct without your own verification.",
+            "Errors of the previous routes (without the full transcript):",
+            json.dumps(handoff.get("attempts") or [], ensure_ascii=False),
+            "Files changed relative to base:",
+            files_text,
+        ]
+        if handoff.get("patch_error"):
+            sections.append(
+                f"Error while preparing the list of changed files: {handoff['patch_error']}"
+            )
+        if handoff.get("state"):
+            sections += ["`harness-state.json` content (limited):", str(handoff["state"])]
+        subagent_results = orchestrator_prompt(handoff.get("subagent_results") or [])
+        if subagent_results:
+            sections += ["Results of the previous explore/review subagents:", subagent_results]
+        if handoff.get("transcript"):
+            sections += [
+                f"Transcript of the previous route `{handoff.get('log_route')}` "
+                "(short extract: which tools were called, how it ended):",
+                str(handoff["transcript"]),
+            ]
+        elif handoff.get("log_tail"):
+            sections += [
+                f"Last {HANDOFF_LOG_CHARS} characters of the log `{handoff.get('log_route')}`"
+                " (redacted; this is not the full transcript):",
+                str(handoff["log_tail"]),
+            ]
+        return prompt + "\n" + "\n\n".join(sections) + "\n"
     sections = [
         "",
         "## Harness route handoff",
@@ -1214,12 +1272,43 @@ def _main(argv: list[str] | None = None) -> int:
     parser.add_argument("--image", default=os.environ.get("HERMES_IMAGE", DEFAULT_IMAGE))
     parser.add_argument("--disabled-routes", default="", help="comma-separated route names to skip")
     parser.add_argument("--verify-json", default="", help="JSON-список verify-проверок target")
+    parser.add_argument(
+        "--complexity",
+        default="",
+        help="P5.2: уровень сложности 1..6; пусто (по умолчанию) — обычный chain без изменений",
+    )
     args = parser.parse_args(argv)
+
+    # P5.1: выбор ключа по issue % N — до первого обращения к NVIDIA_API_KEY.
+    # Дальше весь прогон (preflight, контейнеры, сабагенты) видит только
+    # выбранный ключ; метка слота пишется в meta.json для наблюдаемости.
+    key_slot = apply_key_slot(args.issue)
+    if key_slot["configured"]:
+        log(
+            f"key slot {key_slot['slot']}/{key_slot['slots']} for issue #{args.issue} "
+            f"(source={key_slot['source']})"
+        )
+    else:
+        log("NVIDIA_API_KEY(_1..N) not set; routes will fail until a key is configured")
 
     verify_checks = parse_verify_json(args.verify_json)
 
     chain = json.loads(Path(args.chain).read_text(encoding="utf-8"))
     validate_chain(chain)
+    # P5.2: градация сложности 1..6 → минимально достаточная модель, fallback
+    # только к более способным. Без --complexity (значение по умолчанию —
+    # пустая строка) цепочка остаётся прежней: обратная совместимость.
+    complexity_level = 0
+    if str(args.complexity).strip():
+        try:
+            complexity_level = int(str(args.complexity).strip())
+            chain = graded_chain(chain, complexity_level)
+        except ValueError as exc:
+            raise ChainError(f"invalid --complexity: {exc}") from exc
+        log(
+            f"complexity {complexity_level}: graded chain -> "
+            + " -> ".join(str(route["name"]) for route in chain)
+        )
     prompt = Path(args.prompt).read_text(encoding="utf-8")
     base = Path(args.base).resolve()
     workspace = Path(args.workspace).resolve()
@@ -1236,6 +1325,8 @@ def _main(argv: list[str] | None = None) -> int:
         "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "attempts": attempts,
         "subagents": load_subagent_stats(out_dir),
+        "key_slot": key_slot["slot"],
+        "key_slots": key_slot["slots"],
     }
 
     disabled = {name.strip() for name in args.disabled_routes.split(",") if name.strip() not in ("", "none")}
@@ -1320,6 +1411,7 @@ def _main(argv: list[str] | None = None) -> int:
                 context=repository_context(base, workspace, prompt),
                 route_id=route_id,
                 deadline=deadline - HANDOFF_RESERVE_SECONDS,
+                caller_model=str(route["model"]),
             )
             if explore.get("status") != "completed" or not str(explore.get("result") or "").strip():
                 attempt = {
@@ -1424,6 +1516,7 @@ def _main(argv: list[str] | None = None) -> int:
             ),
             route_id=route_id,
             deadline=deadline - HANDOFF_RESERVE_SECONDS,
+            caller_model=str(route["model"]),
         )
         attempt["review"] = review
         review_text = str(review.get("result") or "").strip()

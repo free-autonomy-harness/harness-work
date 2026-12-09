@@ -18,10 +18,44 @@ from issue_summary import strip_run_summary
 TRUE_VALUES = {"1", "true", "yes", "on"}
 PLAYBOOK_PATH = Path(__file__).resolve().parents[1] / "memory" / "playbook.md"
 
+# P5.5: задача и инструкции — на английском, ответ агента — на русском.
+# Флаг по умолчанию выключен: baseline-промпт остаётся байт-в-байт прежним.
+EN_PROMPT_RU_RESPONSE_ENV = "EN_PROMPT_RU_RESPONSE"
+LANG_RU = "ru"
+LANG_EN = "en"
+
 
 def env_flag(name: str) -> bool:
     """Прочитать булев флаг окружения в едином для memory-режимов формате."""
     return os.environ.get(name, "").lower() in TRUE_VALUES
+
+
+def prompt_language() -> str:
+    """Язык инструкций промпта: 'en' (EN_PROMPT_RU_RESPONSE) или 'ru'."""
+    return LANG_EN if env_flag(EN_PROMPT_RU_RESPONSE_ENV) else LANG_RU
+
+
+def resolve_template(template_arg: str) -> tuple[Path, str]:
+    """Выбрать шаблон промпта под текущий режим языка.
+
+    Выключенный `EN_PROMPT_RU_RESPONSE` → прежний `prompt.md` (baseline,
+    байт-в-байт как раньше). Включённый → соседний `prompt.en.md`
+    (инструкции по-английски, ответ — по-русски). Отсутствие EN-шаблона —
+    ошибка, а не тихий откат на RU: иначе A/B измерял бы не то.
+    """
+    path = Path(template_arg)
+    if prompt_language() != LANG_EN:
+        return path, LANG_RU
+    if path.suffix == ".md":
+        en_path = path.with_name(f"{path.stem}.en.md")
+    else:
+        en_path = path.with_name(f"{path.name}.en.md")
+    if not en_path.is_file():
+        raise FileNotFoundError(
+            f"EN_PROMPT_RU_RESPONSE включён, но EN-шаблон не найден: {en_path} "
+            "(ожидается файл с тем же именем и суффиксом .en.md)"
+        )
+    return en_path, LANG_EN
 
 
 def load_playbook(path: Path) -> tuple[str, str]:
@@ -93,15 +127,20 @@ def load_state(token: str, repo: str, issue: int, bot_login: str = "") -> dict |
     return None
 
 
-def known_models() -> str:
+def known_models(lang: str = LANG_RU) -> str:
     """Точные ID моделей, которые реально разрешены в model_chain.json."""
     path = Path(__file__).with_name("model_chain.json")
     data = json.loads(path.read_text(encoding="utf-8"))
     lines = []
     for route in data:
-        lines.append(
-            f"- `{route['model']}` (маршрут `{route['name']}`, провайдер {route['provider']})"
-        )
+        if lang == LANG_EN:
+            lines.append(
+                f"- `{route['model']}` (route `{route['name']}`, provider {route['provider']})"
+            )
+        else:
+            lines.append(
+                f"- `{route['model']}` (маршрут `{route['name']}`, провайдер {route['provider']})"
+            )
     return "\n".join(lines)
 
 
@@ -137,27 +176,66 @@ PROFILE_HINTS: dict[str, list[str]] = {
 # Историческое имя профиля (`node-vite`) — тот же node-app.
 PROFILE_HINTS["node-vite"] = PROFILE_HINTS["node-app"]
 
+# P5.5: в EN-режиме подсказки профилей тоже на английском — промпт должен
+# быть английским целиком, иначе модель получает смешанные инструкции.
+PROFILE_HINTS_EN: dict[str, list[str]] = {
+    "node-app": [
+        "The `node-app` profile is verified in core before the PR and by the external verifier,",
+        "so the commit must contain:",
+        "- a lockfile (`package-lock.json`) in the root — otherwise `npm ci` is impossible;",
+        "- scripts `typecheck`, `test` (or `test:coverage`) and `build`;",
+        "- unit-coverage: core runs `npm run test:coverage` OR `npm test -- --coverage` — "
+        "for vitest add devDependency `@vitest/coverage-v8`, otherwise the check fails "
+        "(MISSING DEPENDENCY);",
+        "- external `external/verify`: devDependency `@playwright/test` and a trusted browser "
+        "smoke against `vite preview` under base path `/<repo>/` — production HTML without "
+        "`/src/main.tsx`, correct MIME types, no console/page/network errors.",
+    ],
+    "static-site": [
+        "The `static-site` profile is verified in core before the PR and by the external verifier:",
+        "- `npm ci` is NOT required: a static site needs no node dependencies, adding deps "
+        "does not solve the problem;",
+        "- an entry HTML page in the root (for example `index.html`) and non-empty local "
+        "links/assets — a broken link fails the check;",
+        "- the external `external/verify` checks structure and links, and after deploy — the "
+        "HTTP response of the published page (no browser smoke required).",
+    ],
+}
+PROFILE_HINTS_EN["node-vite"] = PROFILE_HINTS_EN["node-app"]
 
-def verify_checks(raw: str) -> str:
+
+def verify_checks(raw: str, lang: str = LANG_RU) -> str:
     """Команды, которые харнес реально выполнит до публикации патча.
 
     Формат входа: JSON-список проверок манифеста (старый формат) либо
     объект ``{"checks": [...], "profiles": [...]}`` от `core/dispatch` —
     тогда после списка добавляются подсказки профилей.
     """
+    en = lang == LANG_EN
+    hints = PROFILE_HINTS_EN if en else PROFILE_HINTS
+    empty = (
+        "(no checks for this target in the manifest)"
+        if en
+        else "(для этого target проверок в манифесте нет)"
+    )
+    unreadable = (
+        "(could not parse the list of checks)"
+        if en
+        else "(не удалось прочитать список проверок)"
+    )
     if not raw.strip():
-        return "(для этого target проверок в манифесте нет)"
+        return empty
     try:
         data = json.loads(raw)
     except json.JSONDecodeError:
-        return "(не удалось прочитать список проверок)"
+        return unreadable
     if isinstance(data, list):
         checks, profiles = data, []
     elif isinstance(data, dict):
         checks = data.get("checks")
         profiles = data.get("profiles") or []
     else:
-        return "(не удалось прочитать список проверок)"
+        return unreadable
     lines: list[str] = []
     if isinstance(checks, list):
         lines = [
@@ -167,13 +245,13 @@ def verify_checks(raw: str) -> str:
         ]
     if isinstance(profiles, list):
         for profile in profiles:
-            hint = PROFILE_HINTS.get(str(profile).strip())
+            hint = hints.get(str(profile).strip())
             if hint:
                 if lines:
                     lines.append("")
                 lines.extend(hint)
     if not lines:
-        return "(для этого target проверок в манифесте нет)"
+        return empty
     return "\n".join(lines)
 
 
@@ -183,6 +261,7 @@ def memory_context(
     issue: int,
     title: str,
     body: str,
+    lang: str = LANG_RU,
 ) -> tuple[str, dict[str, object]]:
     """Собрать static playbook и retrieval без изменения baseline prompt.
 
@@ -206,6 +285,13 @@ def memory_context(
     if not enabled and not shadow and not playbook:
         return "", report
 
+    # P5.5: в EN-режиме заголовки секций — английские (тело playbook/уроков
+    # остаётся как есть: это данные, а не инструкции).
+    playbook_title = (
+        "## Playbook (general working rules)"
+        if lang == LANG_EN
+        else "## Playbook (общие правила работы)"
+    )
     sections: list[str] = []
     if playbook:
         path = Path(os.environ.get("HARNESS_MEMORY_PLAYBOOK_PATH") or PLAYBOOK_PATH)
@@ -213,9 +299,7 @@ def memory_context(
             digest, text = load_playbook(path)
             report["playbook_sha256"] = digest
             if enabled or not shadow:
-                sections.append(
-                    "\n\n## Playbook (общие правила работы)\n\n" + text + "\n"
-                )
+                sections.append("\n\n" + playbook_title + "\n\n" + text + "\n")
         except (OSError, ValueError) as exc:
             report["error"] = f"{type(exc).__name__}: {exc}"
             if strict:
@@ -273,6 +357,14 @@ def main(argv: list[str] | None = None) -> int:
         print("error: GH_TOKEN is not set", file=sys.stderr)
         return 1
 
+    # P5.5: EN_PROMPT_RU_RESPONSE (default off) → инструкции на английском,
+    # ответ на русском. Baseline-промпт при выключенном флаге не меняется.
+    try:
+        template_path, lang = resolve_template(args.template)
+    except FileNotFoundError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+
     issue = api_get(f"/repos/{args.repo}/issues/{args.issue}", token)
     raw_body = str(issue.get("body") or "")
     # Сводка прошлого прогона (блок между harness-summary маркерами, который
@@ -294,7 +386,12 @@ def main(argv: list[str] | None = None) -> int:
         issue=args.issue,
         title=str(issue.get("title") or ""),
         body=task_body,
+        lang=lang,
     )
+    # P5.5: язык инструкций — в отчёте, чтобы A/B (core/ab_report) мог отличить
+    # EN-прогон от RU-baseline по артефакту, а не по догадкам.
+    memory_report["prompt_language"] = lang
+    memory_report["en_prompt_ru_response"] = lang == LANG_EN
     # GET /user недоступен installation token GitHub App (403).
     bot_login = os.environ.get("HARNESS_BOT_LOGIN", "").strip() or "free-autonomy-harness-bot[bot]"
     state = load_state(token, args.repo, args.issue, bot_login=bot_login)
@@ -302,7 +399,12 @@ def main(argv: list[str] | None = None) -> int:
         iteration = int(state.get("iteration", 0) or 1) + 1 if state else 1
     except (TypeError, ValueError):
         iteration = 1
-    template = Path(args.template).read_text(encoding="utf-8")
+    template = template_path.read_text(encoding="utf-8")
+    no_state = (
+        "(no previous state — this is the first run)"
+        if lang == LANG_EN
+        else "(нет предыдущего состояния — это первый прогон)"
+    )
     prompt = render(
         template,
         {
@@ -316,12 +418,12 @@ def main(argv: list[str] | None = None) -> int:
             "STATE": (
                 json.dumps(state, indent=2, ensure_ascii=False)
                 if state
-                else "(нет предыдущего состояния — это первый прогон)"
+                else no_state
             ),
             "TITLE": issue.get("title", ""),
             "BODY": task_body,
-            "KNOWN_MODELS": known_models(),
-            "VERIFY_CHECKS": verify_checks(args.verify_json),
+            "KNOWN_MODELS": known_models(lang),
+            "VERIFY_CHECKS": verify_checks(args.verify_json, lang),
             "MEMORY_SECTION": memory_section,
         },
     )
