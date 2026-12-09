@@ -390,6 +390,32 @@ def kick_core_dispatch() -> None:
         print(f"[notify] cannot kick dispatch (очередь подхватит cron/events): {exc}", file=sys.stderr)
 
 
+def kick_integrations(event_type: str, title: str, detail: str = "", url: str = "") -> None:
+    """P4.2: событие в harness-integrations (Telegram и др.), fail-soft.
+
+    repository_dispatch типа `harness-event` с payload {type,title,detail,url}.
+    Недоступность коннектора не влияет на цикл (ошибка — только в лог).
+    """
+    token = os.environ.get("GH_TOKEN", "").strip()
+    if not token:
+        return
+    repo = os.environ.get("INTEGRATIONS_REPO", "free-autonomy-harness/harness-integrations").strip()
+    payload = {
+        "event_type": "harness-event",
+        "client_payload": {
+            "type": event_type,
+            "title": title,
+            "detail": detail,
+            "url": url,
+        },
+    }
+    try:
+        api("POST", f"/repos/{repo}/dispatches", token, payload)
+        print(f"[notify] integrations kicked: {event_type}")
+    except Exception as exc:  # noqa: BLE001
+        print(f"[notify] integrations dispatch failed (не влияет на цикл): {exc}", file=sys.stderr)
+
+
 def main() -> int:
     try:
         result = _main()
@@ -534,6 +560,7 @@ def _main() -> int:
             },
         )
         print(f"agent failed, publish skipped: {detail}")
+        kick_integrations("agent_failed", f"[{target}] #{issue}", detail=detail, url=agent_url)
         return 0
 
     route = str((meta or {}).get("route") or "unknown")
@@ -603,6 +630,12 @@ def _main() -> int:
         },
     )
     print(f"dispatched publish: {target} #{issue} run={run_id}")
+    kick_integrations(
+        "publish_dispatched",
+        f"[{target}] #{issue}",
+        detail=chain_summary or f"success via {route}",
+        url=agent_url,
+    )
     return 0
 
 
