@@ -60,7 +60,10 @@ SIMPLE_MARKERS: dict[str, str] = {
     "small fix": r"small fix|minor fix",
 }
 
-LABEL_RE = re.compile(r"^complexity\s*[:_-]\s*([0-9]+)$", re.IGNORECASE)
+# Лейбл-оверрайд: `complexity:N`. Босый `complexity` (без значения) — не
+# оверрайд; любой `complexity<разделитель><значение>` обязан быть валидным
+# оверрайдом (число 1..6), иначе это громкая ошибка прогона.
+LABEL_RE = re.compile(r"^complexity(?:\s*[:_-]\s*(\S+))?$", re.IGNORECASE)
 # Путь/файл в тексте задачи: `src/app.ts`, `README.md`, `package.json`.
 FILE_RE = re.compile(r"[\w./\-]+\.[A-Za-z][A-Za-z0-9]{0,7}\b")
 
@@ -106,14 +109,25 @@ def estimate_complexity(title: str, body: str) -> dict[str, Any]:
 def override_from_labels(labels: list[str]) -> tuple[int, str] | None:
     """Лейбл `complexity:N` (1..6) → (уровень, лейбл); нет лейбла → None.
 
-    Значение вне 1..6 — ValueError: ручной оверрайд обязан быть применён
-    или явно упасть, тихий откат к эвристике спрятал бы ошибку человека.
+    Значение вне 1..6 или нечисловое (`complexity:abc`) — ValueError: ручной
+    оверрайд обязан быть применён или явно упасть, тихий откат к эвристике
+    спрятал бы ошибку человека.
     """
     for label in labels or []:
         match = LABEL_RE.match(str(label).strip())
         if not match:
             continue
-        level = int(match.group(1))
+        raw = match.group(1)
+        if raw is None:
+            # Босый «complexity» без значения — не попытка оверрайда.
+            continue
+        try:
+            level = int(raw)
+        except ValueError:
+            raise ValueError(
+                f"complexity label must be `complexity:N` "
+                f"with N in {MIN_LEVEL}..{MAX_LEVEL}: {label!r}"
+            ) from None
         if not MIN_LEVEL <= level <= MAX_LEVEL:
             raise ValueError(
                 f"complexity label out of range {MIN_LEVEL}..{MAX_LEVEL}: {label!r}"

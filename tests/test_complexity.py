@@ -22,6 +22,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
 
 import complexity  # noqa: E402
+import fetch_issue  # noqa: E402
 import run_chain  # noqa: E402
 
 
@@ -258,10 +259,30 @@ class RunChainComplexityTest(unittest.TestCase):
             self.assertEqual(meta["complexity_level"], 3)
 
     def test_invalid_complexity_fails_loud(self) -> None:
+        """Битый --complexity — громкая ошибка (как parse_verify_json):
+        run_chain.main пишет meta.json с ошибкой и возвращает 1."""
         for value in ("0", "7", "abc"):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
-                code, meta, _ = self.run_chain_with(Path(tmp), ["--complexity", value])
+                root = Path(tmp)
+                (root / "out").mkdir()
+                (root / "base").mkdir()
+                (root / "prompt.txt").write_text("do the task", encoding="utf-8")
+                chain_file = root / "chain.json"
+                chain_file.write_text(json.dumps(full_chain()), encoding="utf-8")
+                argv = [
+                    "--chain", str(chain_file),
+                    "--prompt", str(root / "prompt.txt"),
+                    "--base", str(root / "base"),
+                    "--workspace", str(root / "workspace"),
+                    "--out", str(root / "out"),
+                    "--target", "sandbox",
+                    "--issue", "10",
+                    "--base-sha", "a" * 40,
+                    "--complexity", value,
+                ]
+                code = run_chain.main(argv)
                 self.assertEqual(code, 1)
+                meta = json.loads((root / "out" / "meta.json").read_text(encoding="utf-8"))
                 self.assertIn("invalid --complexity", str(meta.get("error")))
 
 
@@ -269,10 +290,18 @@ class FetchIssueComplexityTest(unittest.TestCase):
     """fetch_issue пишет complexity.json; промпт не меняется (shadow)."""
 
     def run_main(self, tmp: Path, labels: list[str], title: str = "Задача", body: str = "Сделай X.") -> tuple[int, Path, str]:
+        import fetch_issue  # noqa: E402 — как в тестах ниже
+
         template = tmp / "prompt.md"
         template.write_text("TITLE={{TITLE}}\nBODY={{BODY}}\n", encoding="utf-8")
         out_dir = tmp / "out"
-        issue = {"number": 7, "title": title, "body": body, "labels": labels}
+        issue = {
+            "number": 7,
+            "title": title,
+            "body": body,
+            # GitHub API отдаёт лейблы объектами {"name": ...}.
+            "labels": [{"name": label} for label in labels],
+        }
 
         def fake_get(path: str, token: str) -> dict:
             if path.endswith("/issues/7"):
@@ -305,8 +334,6 @@ class FetchIssueComplexityTest(unittest.TestCase):
         return code, out_dir, stderr.getvalue()
 
     def test_complexity_report_written_and_prompt_unchanged(self) -> None:
-        import fetch_issue
-
         with tempfile.TemporaryDirectory() as tmp:
             code, out_dir, err = self.run_main(
                 Path(tmp), ["complexity:4"], body="Сделай X."
@@ -322,8 +349,6 @@ class FetchIssueComplexityTest(unittest.TestCase):
             self.assertNotIn("complexity", prompt.lower())
 
     def test_heuristic_used_without_label(self) -> None:
-        import fetch_issue
-
         with tempfile.TemporaryDirectory() as tmp:
             code, out_dir, err = self.run_main(Path(tmp), [])
             self.assertEqual(code, 0, err)
@@ -332,8 +357,6 @@ class FetchIssueComplexityTest(unittest.TestCase):
             self.assertTrue(1 <= report["level"] <= 6)
 
     def test_invalid_label_fails_loud(self) -> None:
-        import fetch_issue
-
         with tempfile.TemporaryDirectory() as tmp:
             code, out_dir, err = self.run_main(Path(tmp), ["complexity:9"])
             self.assertEqual(code, 1)

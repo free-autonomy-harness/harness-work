@@ -183,7 +183,12 @@ class WorkflowSlotExpressionTest(unittest.TestCase):
         self.assertEqual(self.doc["concurrency"]["cancel-in-progress"], False)
         steps = self.doc["jobs"]["agent"]["steps"]
         slot_step = next(s for s in steps if s.get("name") == "Resolve key slot")
-        self.assertIn("SLOT=$((ISSUE % SLOTS))", slot_step["run"])
+        run = slot_step["run"]
+        # Слот всегда считается в bash: KEY_SLOT от dispatch приоритетен,
+        # иначе issue % SLOTS с маппингом 0 → N (как slot_for_issue).
+        self.assertIn("SLOT=$((ISSUE_N % SLOTS))", run)
+        self.assertIn('if [ "$SLOT" -eq 0 ]; then SLOT=$SLOTS; fi', run)
+        self.assertIn('SLOT="${KEY_SLOT:-}"', run)
 
     def test_no_arithmetic_operators_in_expressions(self) -> None:
         # GitHub expressions не поддерживают % — вся арифметика только в bash.

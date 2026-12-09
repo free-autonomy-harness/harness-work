@@ -25,11 +25,13 @@ ROLE_MODELS: dict[str, str] = {
 }
 # Резервные модели роли: берутся, когда основная модель роли совпала с
 # моделью текущего прогона (сам себя дёргать нельзя) или основная упала.
+# Резерв — тоже модель той же роли (не «любая модель цепочки»), поэтому
+# смысл вызова не меняется.
 ROLE_FALLBACKS: dict[str, tuple[str, ...]] = {
-    "docs": ("thinkingmachines/inkling-2-small",),
+    "docs": ("z-ai/glm-5.3-flash",),
     "simple": ("minimaxai/minimax-m3.1-flash",),
     "code": ("thinkingmachines/inkling-2-small",),
-    "review": ("minimaxai/minimax-m3.1-flash",),
+    "review": ("z-ai/glm-5.3-flash",),
 }
 VALID_ROLES: tuple[str, ...] = tuple(sorted(ROLE_MODELS))
 
