@@ -93,6 +93,32 @@ Hermes worker: получает issue, запускает модель, отда
   `en_prompt_ru_response` — по нему A/B-отчёт core может отличить EN-прогон
   от RU-baseline.
 
+## P5.2: градация сложности 1–6 → минимально достаточная модель
+
+- `scripts/complexity.py` — детерминированная оценка сложности задачи
+  (`estimate_complexity`) и выбор цепочки под уровень (`graded_chain`).
+  Уровень = лейбл `complexity:N` (1..6) на issue, а без него — эвристика
+  по title+body: объём текста, число упомянутых файлов, «сложные» маркеры
+  (refactor, integration, security, data-migration, concurrency,
+  architecture) против «простых» (rename, typo, docs, small fix). Разбор
+  (слова/файлы/маркеры) пишется в `out/complexity.json` всегда — shadow-
+  данные, чтобы калибровать пороги по живым прогонам A/B, а не по ощущениям.
+- Лестница способностей (`MODEL_CAPABILITY_LEVELS`): 1 → nemotron,
+  2 → inkling, 3 → mistral, 4 → minimax, 5 → glm, 6 → kimi (уровень 6 =
+  самая сложная задача = самая способная модель). Цепочка уровня N стартует
+  с модели уровня N и при падении идёт только к БОЛЕЕ способным (N+1…6):
+  слабые модели на сложной задаче сознательно не тратятся. Уровень 6 —
+  цепочка из одного маршрута (kimi): более способных нет.
+- Применение выключено по умолчанию (обратная совместимость): `run_chain.py`
+  без `--complexity` использует обычный `model_chain.json` без изменений.
+  Включение — `HARNESS_COMPLEXITY_GRADING=1` (vars репозитория или input
+  `complexity_grading=on` у `work / agent` для ручного A/B); `run_agent.sh`
+  тогда передаёт `run_chain.py --complexity N` из `out/complexity.json`.
+  Файла нет или флаг off — цепочка прежняя. Битый лейбл (`complexity:9`) —
+  громкая ошибка `fetch_issue`, а не тихий откат к эвристике.
+- При активной градации `meta.json` содержит `complexity_level`; регрессии —
+  в `tests/test_complexity.py`.
+
 ## Тестирующий юзер и cost
 
 - `work / test-user` — отдельный vision-ревьюер живого проекта: скриншоты

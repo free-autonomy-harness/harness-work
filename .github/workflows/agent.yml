@@ -74,7 +74,11 @@ concurrency:
   # N параллельных прогонов, по одному на ключ. Ручные запуски без slot
   # работают как раньше (группа per-issue). GitHub expressions не умеют
   # арифметику (%), поэтому job рассчитывает слот в шаге Resolve key slot.
-  group: ${{ inputs.key_slot && format('work-agent-slot-{0}', inputs.key_slot) || format('work-agent-{0}-{1}', inputs.target, inputs.issue) }}
+  # P2.2: per-issue, а не per-target — задачи разных issue одного target
+  # стартуют одновременно; две итерации одной issue — никогда.
+  # Слот ключа считается в шаге Resolve key slot (bash: ISSUE % SLOTS),
+  # потому что GitHub Actions НЕ поддерживает оператор % в expressions.
+  group: work-agent-${{ inputs.target }}-${{ inputs.issue }}
   cancel-in-progress: false
 
 jobs:
@@ -249,6 +253,12 @@ jobs:
           # Пусто = тот же пятиступенчатый chain, что и у основного агента.
           # Переменная нужна только для аварийного single-model override.
           HERMES_SUBAGENT_MODEL: ${{ vars.HERMES_SUBAGENT_MODEL || '' }}
+          # P5.2: градация сложности 1–6 → минимально достаточная модель.
+          # По умолчанию off — обычный chain без изменений. Уровень берётся
+          # из out/complexity.json (лейбл `complexity:N` или авто-оценка);
+          # vars.HARNESS_COMPLEXITY_GRADING включает градацию для всей
+          # очереди, input — для ручного A/B-прогона.
+          HARNESS_COMPLEXITY_GRADING: ${{ inputs.complexity_grading == 'on' && '1' || vars.HARNESS_COMPLEXITY_GRADING || '0' }}
           TARGET: ${{ inputs.target }}
           ISSUE: ${{ inputs.issue }}
           BASE_SHA: ${{ inputs.base_sha }}

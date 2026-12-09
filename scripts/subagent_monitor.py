@@ -83,12 +83,18 @@ class SubagentMonitor:
         coding_image: str = DEFAULT_IMAGE,
         coding_runner: Any = None,
         routes: dict[str, str] | None = None,
+        allowed_models: list[str] | None = None,
     ):
         self.workspace = workspace.resolve()
         self.api_key = api_key
         self.models = list(models or ([model] if model else load_chain_models()))
         if not self.models:
             raise ValueError("subagent model chain is empty")
+        # Allow-list для ролевых вызовов: все модели, которые харнес вообще
+        # готов звать (обычно полная цепочка). Отличается от self.models,
+        # который может быть сужен флагом --model: сужение не должно
+        # ломать вызов по тегу роли.
+        self.allowed_models = list(allowed_models) if allowed_models else list(self.models)
         # Имя маршрута → модель: по route_id восстанавливаем модель прогона,
         # чтобы запретить self-call даже для запросов, написанных агентом
         # вручную (caller_model в JSON может быть не указан).
@@ -240,7 +246,7 @@ class SubagentMonitor:
         return role_models(
             request.role,
             caller_model=self._caller_model(request),
-            allowed=self.models,
+            allowed=self.allowed_models,
         )
 
     def _execute_subagent(self, request: SubagentRequest) -> SubagentResponse:

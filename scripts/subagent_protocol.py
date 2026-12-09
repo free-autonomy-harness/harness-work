@@ -65,9 +65,11 @@ def roles_prompt() -> str:
 def role_models(role: str, caller_model: str = "", allowed: object = ()) -> list[str]:
     """Модели для вызова по тегу роли (НЕ общая цепочка).
 
-    Основная модель роли — из ROLE_MODELS. Если она совпадает с моделью
-    текущего прогона, self-call запрещён: берётся резерв роли. Если и резерв
-    совпадает (или резервов нет) — SelfCallError (fail-closed).
+    Основная модель роли — из ROLE_MODELS, дальше её резерв(ы). Модель
+    текущего прогона исключается из кандидатов ЛЮБОГО вида: субагент не
+    должен звать ту же модель, что и сам агент (перегрузка провайдера и
+    бессмысленный повтор). Если после исключения кандидатов не осталось —
+    SelfCallError (fail-closed), модель не вызывается.
 
     `allowed` — модели, которые харнес вообще готов звать (обычно цепочка):
     роль не может вывести вызов за этот allow-list.
@@ -77,14 +79,7 @@ def role_models(role: str, caller_model: str = "", allowed: object = ()) -> list
         raise RoleError("empty role has no models: use the default chain instead")
     primary = ROLE_MODELS[role]
     fallbacks = [model for model in ROLE_FALLBACKS.get(role, ()) if model != primary]
-    if caller_model and primary == caller_model:
-        candidates = [model for model in fallbacks if model != caller_model]
-        if not candidates:
-            raise SelfCallError(
-                f"role {role!r} maps only to the current model {caller_model!r}: self-call forbidden"
-            )
-    else:
-        candidates = [primary, *fallbacks]
+    candidates = [primary, *fallbacks]
     if allowed:
         allowed_set = set(allowed)  # type: ignore[arg-type]
         restricted = [model for model in candidates if model in allowed_set]
@@ -93,6 +88,13 @@ def role_models(role: str, caller_model: str = "", allowed: object = ()) -> list
                 f"role {role!r} has no allowed model (allowed: {sorted(allowed_set)})"
             )
         candidates = restricted
+    if caller_model:
+        without_caller = [model for model in candidates if model != caller_model]
+        if not without_caller:
+            raise SelfCallError(
+                f"role {role!r} maps only to the current model {caller_model!r}: self-call forbidden"
+            )
+        candidates = without_caller
     return candidates
 
 

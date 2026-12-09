@@ -173,17 +173,35 @@ class WorkflowSlotExpressionTest(unittest.TestCase):
         self.assertEqual(slot["default"], "")
         self.assertFalse(slot["required"])
 
-    def test_concurrency_group_is_per_issue_with_slot_in_bash(self) -> None:
-        # P5.1: GitHub не поддерживает оператор % в expressions — слот
-        # вычисляется в bash-шаге Resolve key slot, а concurrency группа
-        # остаётся per-issue (P2.2).
+    def test_concurrency_group_is_slot_based(self) -> None:
+        # P5.1: прогоны от core/dispatch попадают в группу слота (1 прогон
+        # на слот → не больше N параллельных); ручные запуски без slot —
+        # в прежнюю per-issue группу. % в GitHub expressions не работает,
+        # поэтому сама группа арифметики не содержит.
         group = self.doc["concurrency"]["group"]
-        self.assertIn("work-agent-${{ inputs.target }}-${{ inputs.issue }}", group)
-        self.assertNotIn("%", group)
+        self.assertIn("work-agent-slot-", group)
+        self.assertIn("inputs.key_slot", group)
+        self.assertIn("format('work-agent-{0}-{1}', inputs.target, inputs.issue)", group)
         self.assertEqual(self.doc["concurrency"]["cancel-in-progress"], False)
+
+    def test_no_arithmetic_operators_in_expressions(self) -> None:
+        # GitHub expressions не поддерживают % — вся арифметика только в bash.
+        import re
+
+        text = WF.read_text(encoding="utf-8")
+        for expr in re.findall(r"\$\{\{.*?\}\}", text):
+            self.assertNotIn("%", expr, msg=expr)
+
+    def test_key_slot_step_computes_one_based_slot(self) -> None:
+        # Слот 1..N, тот же счёт, что в scripts/key_slots.py и core/dispatch.
         steps = self.doc["jobs"]["agent"]["steps"]
         slot_step = next(s for s in steps if s.get("name") == "Resolve key slot")
-        self.assertIn("SLOT=$((ISSUE % SLOTS))", slot_step["run"])
+        self.assertEqual(slot_step["env"]["KEY_SLOT"], "${{ inputs.key_slot }}")
+        self.assertIn("HARNESS_KEY_SLOTS", slot_step["env"]["KEY_SLOTS"])
+        script = slot_step["run"]
+        self.assertIn("% SLOTS", script)
+        self.assertIn("-eq 0", script)
+        self.assertIn("SLOT=$SLOTS", script)
 
     def test_secret_lookup_uses_bash_computed_slot(self) -> None:
         steps = self.doc["jobs"]["agent"]["steps"]
