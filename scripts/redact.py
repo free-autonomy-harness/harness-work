@@ -27,11 +27,6 @@ def redact(text: str, *, extra_secrets: list[str] | None = None) -> str:
     return result
 
 
-def redact_env_only(text: str) -> str:
-    """Redact only env-based secrets (no extra secrets)."""
-    return redact(text, extra_secrets=None)
-
-
 if __name__ == "__main__":
     import sys
     text = sys.stdin.read()
