@@ -38,3 +38,19 @@
 - symptom: Четыре модельных маршрута подряд не довели задачу до конца: kimi — HTTP 429 (exit 2), mistral и minimax — отсутствие прогресса 1200 с с kill контейнера (exit 137), glm-5.3-flash — провайдер не отвечал 5 попыток подряд (exit 2).
 - action: Использовать каскад префлайт плюс route с перебором маршрутов; после четырёх отказов переключиться на резервный маршрут nemotron-super-vl-nvidia, который завершил задачу успешно.
 - evidence_contrast: ДО: четыре подряд неудачных route-попытки (429, два idle-kill по 1200 с, провайдер без ответа), прогресса нет. ПОСЛЕ: nemotron-маршрут exit 0 примерно за 463 с, статус прогона success.
+
+## bound-news-after-ttl-dedup-sort
+
+- target: fain
+- task_type: news-data-update
+- symptom: Набор новостей требовал автоматического ограничения до 50 свежих уникальных записей и проверок TTL, дедупликации и порядка сортировки.
+- action: В scripts/update_news.mjs установлен MAX_ITEMS = 50 и отсечение после TTL, дедупликации и сортировки. В test/update_news.test.js добавлены проверки свежих 50 item, дедупликации и TTL. data/news.json обновлён реальным запуском скрипта.
+- evidence_contrast: До: test/update_news.test.js не содержал проверок свежих 50 item, дедупликации и TTL. После: проверки добавлены, npm test — 43/43, а data/news.json после реального запуска содержит 50 item с сортировкой desc, дедупликацией и соблюдением TTL.
+
+## fail-soft-on-unavailable-rss
+
+- target: fain
+- task_type: fail-soft-fetch
+- symptom: RSS были недоступны во время реального запуска скрипта обновления новостей.
+- action: Сработал fail-soft: скрипт не завершился аварийно, а весь запуск route завершился с кодом 0.
+- evidence_contrast: До: RSS были недоступны. После: скрипт завершился с кодом 0, fail-soft сработал, а итоговый JSON прошёл проверку news-json-valid с результатом ok=true.

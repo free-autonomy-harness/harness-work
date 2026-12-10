@@ -1,5 +1,5 @@
 {
-  "version": "2026-12-08.6d650cd2",
+  "version": "2026-12-10.6ed801d3",
   "lessons": [
     {
       "id": "pages-source-only-deploy",
@@ -72,6 +72,46 @@
       "source_run": "run-47855353663",
       "source_issue": 25,
       "created_at": "2026-12-07T15:32:49+00:00",
+      "ttl_days": 180,
+      "outcomes": {
+        "successes": 1,
+        "failures": 0
+      },
+      "status": "published"
+    },
+    {
+      "id": "bound-news-after-ttl-dedup-sort",
+      "target": "fain",
+      "task_type": "news-data-update",
+      "language": "javascript",
+      "symptom": "Набор новостей требовал автоматического ограничения до 50 свежих уникальных записей и проверок TTL, дедупликации и порядка сортировки.",
+      "cause": "Ограничение размера реализовано через MAX_ITEMS = 50 после этапов TTL, дедупликации и сортировки, поэтому актуальные уникальные записи отбираются до усечения набора.",
+      "action": "В scripts/update_news.mjs установлен MAX_ITEMS = 50 и отсечение после TTL, дедупликации и сортировки. В test/update_news.test.js добавлены проверки свежих 50 item, дедупликации и TTL. data/news.json обновлён реальным запуском скрипта.",
+      "verify_evidence": "npm test — 43/43; npm run typecheck — успешно; проверка news-json-valid — ok=true. Итоговый JSON содержит 50 item, сортировку desc, дедупликацию и соблюдение TTL.",
+      "evidence_contrast": "До: test/update_news.test.js не содержал проверок свежих 50 item, дедупликации и TTL. После: проверки добавлены, npm test — 43/43, а data/news.json после реального запуска содержит 50 item с сортировкой desc, дедупликацией и соблюдением TTL.",
+      "source_run": "run-48599622177",
+      "source_issue": 54,
+      "created_at": "2026-12-10T16:59:43+00:00",
+      "ttl_days": 180,
+      "outcomes": {
+        "successes": 1,
+        "failures": 0
+      },
+      "status": "published"
+    },
+    {
+      "id": "fail-soft-on-unavailable-rss",
+      "target": "fain",
+      "task_type": "fail-soft-fetch",
+      "language": "javascript",
+      "symptom": "RSS были недоступны во время реального запуска скрипта обновления новостей.",
+      "cause": "Источники RSS оказались недоступны во время обновления данных.",
+      "action": "Сработал fail-soft: скрипт не завершился аварийно, а весь запуск route завершился с кодом 0.",
+      "verify_evidence": "Проверка выполнения route: exit=0, error=null; preflight: exit=0, error=null; проверка news-json-valid — ok=true. Итоговый отчёт подтверждает срабатывание fail-soft при недоступных RSS.",
+      "evidence_contrast": "До: RSS были недоступны. После: скрипт завершился с кодом 0, fail-soft сработал, а итоговый JSON прошёл проверку news-json-valid с результатом ok=true.",
+      "source_run": "run-48599622177",
+      "source_issue": 54,
+      "created_at": "2026-12-10T16:59:43+00:00",
       "ttl_days": 180,
       "outcomes": {
         "successes": 1,
