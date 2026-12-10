@@ -1030,7 +1030,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--issue-repo", required=True, help="owner/harness-core")
     parser.add_argument("--issue", required=True, type=int)
     parser.add_argument("--out-dir", required=True, type=Path)
-    parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument("--dry-run", action="store_true",
                         help="не писать в GitHub: вердикт в файл и stdout")
     parser.add_argument("--spec-repo", default="",
@@ -1039,7 +1038,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="base-ветка target-репо: оттуда читается SPEC.md "
                              "(надзор после done) и в неё открывается SPEC PR")
     parser.add_argument("--target-alias", default="",
-                        help="alias проекта из core/targets (sandbox): задачи "
+                        help="alias проекта из core/targets (например fain): задачи "
                              "получают его в заголовке и лейбле target:<alias>, "
                              "иначе dispatch не понимает, в каком репо работать")
     parser.add_argument("--merge-spec", action="store_true",
