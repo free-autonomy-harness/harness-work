@@ -30,7 +30,7 @@ on:
         type: string
         default: "main"
       target_alias:
-        description: "Alias проекта из core/targets (например sandbox) — задачи получают target:<alias>"
+        description: "Alias проекта из core/targets (например fain) — задачи получают target:<alias>"
         required: false
         type: string
         default: ""

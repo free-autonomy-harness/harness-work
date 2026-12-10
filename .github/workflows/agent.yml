@@ -20,11 +20,7 @@ on:
         required: true
         type: string
       target_repo:
-        description: owner/harness-sandbox
-        required: true
-        type: string
-      target_branch:
-        description: target default branch
+        description: owner/target-repo (например owner/harness-fain)
         required: true
         type: string
       verify_json:
