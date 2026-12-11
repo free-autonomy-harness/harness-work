@@ -173,8 +173,10 @@ class NotifyWorkflowTest(unittest.TestCase):
         self.assertEqual(with_["repositories"], "${{ steps.integrations.outputs.name }}")
         self.assertNotIn("harness-integrations", str(with_["repositories"]))
         self.assertEqual(with_.get("permission-actions"), "write")
+        # repository_dispatch требует ещё и Contents: write (403 без него).
+        self.assertEqual(with_.get("permission-contents"), "write")
         permissions = {k: v for k, v in with_.items() if k.startswith("permission-")}
-        self.assertEqual(list(permissions), ["permission-actions"])
+        self.assertEqual(list(permissions), ["permission-contents", "permission-actions"])
 
     def test_token_step_is_fail_soft(self) -> None:
         self.assertTrue(self.token.get("continue-on-error"))
