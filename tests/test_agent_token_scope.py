@@ -29,7 +29,7 @@ branch: main
 """
 IMMUNE_REPOS = {
     "free-autonomy-harness/fah-verify",
-    "free-autonomy-harness/manage-settings",
+    "free-autonomy-harness/fah-manage-settings",
 }
 
 
@@ -98,7 +98,7 @@ class AgentTokenScopeTest(unittest.TestCase):
             )
 
         # target_repo приходит из repo в target YAML-манифесте; immune-list
-        # передаётся в скрипт явно (fah-verify / manage-settings).
+        # передаётся в скрипт явно (fah-verify / fah-manage-settings).
         self.assertEqual(
             self.resolve_step["env"]["TARGET_REPO"],
             "${{ inputs.target_repo }}",

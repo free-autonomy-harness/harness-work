@@ -11,7 +11,7 @@
   * owner совпадает с ``--owner`` (если он передан) — иначе exit 2;
   * пустые значения отклоняются;
   * репозитории из immune-list (по умолчанию fah-verify и
-    manage-settings) отклоняются — токен агента не должен получать
+    fah-manage-settings) отклоняются — токен агента не должен получать
     доступ к слою проверки.
 
 Список дедуплицируется (target == issue -> одна запись), порядок:
@@ -30,7 +30,7 @@ from typing import NoReturn
 
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 DEFAULT_IMMUNE_LIST = (
-    "free-autonomy-harness/fah-verify,free-autonomy-harness/manage-settings"
+    "free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify"
 )
 
 

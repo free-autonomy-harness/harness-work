@@ -851,7 +851,7 @@ def dispatch_spec_merge(
     """Доверенный merge SPEC PR через Admin App (`manage / spec-merge`).
 
     Admin App — единственный, у кого есть `Administration: write`; он может
-    обойти branch protection. Guard на стороне manage-settings: merge
+    обойти branch protection. Guard на стороне fah-manage-settings: merge
     разрешён только если PR меняет ровно один data-файл (SPEC.md).
 
     Диспатч асинхронный: ответ говорит только «запрос принят», поэтому
@@ -1044,7 +1044,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--merge-spec", action="store_true",
                         help="автоматически слить SPEC PR через доверенный "
                              "workflow manage / spec-merge (Admin App)")
-    parser.add_argument("--manage-repo", default="free-autonomy-harness/manage-settings",
+    parser.add_argument("--manage-repo", default="free-autonomy-harness/fah-manage-settings",
                         help="репо с доверенными workflow'ами (merge SPEC PR)")
     parser.add_argument("--diary-repo", default="",
                         help="репо-дневник (по умолчанию --issue-repo)")
@@ -1174,7 +1174,7 @@ def main(argv: list[str] | None = None) -> int:
                 if args.merge_spec and spec_result.get("pr"):
                     manage_token = os.environ.get("MANAGE_TOKEN", "").strip()
                     if not manage_token:
-                        spec_result["merge_error"] = "нет MANAGE_TOKEN (actions:write на manage-settings)"
+                        spec_result["merge_error"] = "нет MANAGE_TOKEN (actions:write на fah-manage-settings)"
                     else:
                         manage_gh = GitHub(manage_token)
                         try:

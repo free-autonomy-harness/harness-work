@@ -7,7 +7,7 @@
 
 Инварианты:
   * `requirements.txt` существует и объявляет `yaml` (PyYAML) с верхней
-    границей `<7` — как в `core`/`verify`/`manage-settings`;
+    границей `<7` — как в `core`/`verify`/`fah-manage-settings`;
   * `ci.yml` ставит зависимости ДО прогона тестов;
   * все сторонние импорты тестов (`tests/*.py`) покрыты requirements.txt.
 """

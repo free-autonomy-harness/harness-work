@@ -5,7 +5,7 @@
 для токена агента. Статический YAML-тест
 (``test_agent_token_scope.py``) фиксирует проводку workflow; этот модуль
 исполняет сам скрипт и проверяет runtime-инвариант: immune-репозитории
-(``fah-verify``, ``manage-settings``) в токен попасть не могут.
+(``fah-verify``, ``fah-manage-settings``) в токен попасть не могут.
 """
 from __future__ import annotations
 
@@ -15,11 +15,11 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "resolve_token_repos.py"
-IMMUNE = "free-autonomy-harness/fah-verify,free-autonomy-harness/manage-settings"
+IMMUNE = "free-autonomy-harness/fah-manage-settings,free-autonomy-harness/fah-verify"
 TARGET = "free-autonomy-harness/harness-sandbox"
 ISSUE = "free-autonomy-harness/harness-core"
 VERIFY = "free-autonomy-harness/fah-verify"
-MANAGE = "free-autonomy-harness/manage-settings"
+MANAGE = "free-autonomy-harness/fah-manage-settings"
 
 
 def run_resolver(*args: str) -> subprocess.CompletedProcess[str]:

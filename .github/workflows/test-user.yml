@@ -101,7 +101,7 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
 
-      # Токен на manage-settings: только actions:write, чтобы диспатчить
+      # Токен на fah-manage-settings: только actions:write, чтобы диспатчить
       # доверенный workflow `manage / spec-merge` (Admin App сливает SPEC PR).
       # Права App здесь НЕ перечисляются шире, чем нужно для одного шага.
       - name: Manage token (merge SPEC PR)
@@ -112,7 +112,7 @@ jobs:
           app-id: ${{ secrets.APP_ID }}
           private-key: ${{ secrets.APP_PRIVATE_KEY }}
           owner: ${{ github.repository_owner }}
-          repositories: manage-settings
+          repositories: fah-manage-settings
           permission-actions: write
 
       - name: Install dependencies
