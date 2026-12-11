@@ -1,0 +1,89 @@
+# Справочник агента: fah-work
+
+Компактный рабочий справочник для агента и субагента, который работает в
+`fah-work` (на GitHub пока `harness-work`) — воркере FAH. Получает задачу из
+`fah-core`, запускает модель в Docker, отдаёт патч артефактом.
+
+## Модели и цепочка (`model_chain.json`)
+
+Единый список для основного агента и субагентов, с таймаутом каждого маршрута
+`timeout_seconds: 3900`:
+
+1. `moonshotai/kimi-k3.1-pro` — Kimi K3.1 Pro
+2. `mistralai/mistral-large-4-1t-a52b` — Mistral Large 4
+3. `z-ai/glm-5.3-flash` — GLM 5.3 Flash
+4. `minimaxai/minimax-m3.1-flash` — MiniMax M3.1 Flash
+5. `nvidia/nemotron-3.5-super-vl-120b-a12b` — Nemotron 3.5 Super VL 120B A12B
+
+Fallback сохраняет накопленные правки и передаёт следующей модели ограниченный
+redacted handoff (`harness-state`, список файлов, хвост лога). Общий бюджет
+цепочки `HARNESS_CHAIN_BUDGET_SECONDS=20400` (340 мин), с запасом до лимита
+GitHub job 360 мин.
+
+- `scripts/preflight_once.py` — короткий `2+2` preflight NVIDIA перед каждым
+  маршрутом; лимит 300 с (`PREFLIGHT_TIMEOUT_SECONDS`), при неудаче маршрут
+  пропускается без основного вызова.
+- `scripts/run_chain.py` — цепочка маршрутов, handoff между ними.
+- `scripts/make_patch.sh` — патч из workspace без `.git`.
+- `scripts/smoke_model.py` — smoke одного маршрута (`--preflight`, `--deep`).
+- `scripts/fetch_issue.py` — промпт из issue + state + команды verify;
+  `--verify-json` передаёт секцию проверок из манифеста в промпт.
+
+## Субагенты (обязательные explore / review)
+
+- До основного вызова — read-only **explore**; после изменений — независимый
+  **review** итогового diff. Оба обязательны; finish без них блокируется.
+- Дополнительные вызовы — через atomic queue `.harness-subagents/<id>/`
+  (запись tmp + rename, уникальные id, namespace request/response). Ответы
+  прошлых routes не принимаются (stale response).
+- Нет жёсткого лимита 120 с: `timeout_seconds: null` = оставшееся время текущего
+  main route (`HARNESS_ROUTE_DEADLINE`).
+- `scripts/subagent_once.py` — один bounded NVIDIA вызов отдельным процессом
+  (`NVIDIA_SUBAGENT_HTTP_TIMEOUT`, default 110 с). Монитор:
+  `--max-parallel "${HARNESS_SUBAGENT_MAX_PARALLEL:-4}"`.
+
+## Память агента (shadow / baseline / playbook / retrieved)
+
+- `scripts/structured_memory.py` — read-only retrieval из versioned snapshot
+  `memory/published.json` (записи нет, online learning нет). Schema +
+  quarantine + forbidden-pattern checks, лексический/BM25 поиск, максимум 3
+  урока, ограниченный token budget, namespace target+task+language.
+- Обычная очередь — **shadow**: snapshot читается, выборка пишется в
+  `memory.json`, но prompt остаётся byte-identical baseline.
+- `HARNESS_MEMORY_ENABLED=true` — только после живого A/B-решения.
+- `memory/playbook.md` — статические правила для экспериментального режима;
+  `HARNESS_MEMORY_PLAYBOOK=true` добавляет секцию правил в prompt.
+- `work / agent` принимает `memory_mode=baseline|shadow|playbook|retrieved`.
+  Обычная очередь — `shadow` (prompt без изменений).
+
+## P5.5: английский промпт, русский ответ
+
+- `scripts/prompt.en.md` — английская версия промпта, ответ **на русском**.
+- Переключатель `EN_PROMPT_RU_RESPONSE` (default off).
+
+## Диагностика и секреты
+
+- Все маршруты используют `NVIDIA_API_KEY` (`key_env` в `model_chain.json`).
+  Ключ только в env-file своего маршрута (`0600`), удаляется после вызова.
+- `NVIDIA_API_KEY_1..N` + `HARNESS_KEY_SLOTS=N` — параллельные слоты
+  (`slot = issue % N`). 1 ключ = 1 слот.
+- `egress-allowlist.sh` — iptables default DROP, белый список ассетов; в лог
+  попадают только provider/model, число аргументов, имена флагов.
+- `notify.py` читает `meta.attempts` и `usage-<route>.json` — structured
+  цепочка вида `kimi: HTTP 429 … → mistral: success …`.
+
+## Запреты агента
+
+- Не писать уроки, не править target-репо (sandbox/lab/fain) и контент-репо
+  (хроника) руками, не закрывать/чистить issue напрямую.
+- Не трогать `docs/plan/*` и `AGENTS.md`.
+- Не делать `manage / repo-new`, не создавать `targets/*.yml` вручную.
+
+## Команды тестов (work)
+
+```bash
+pip install -r requirements.txt
+python -m unittest discover -s tests -v
+python -m py_compile scripts/*.py
+bash tests/test_runner.sh
+```
