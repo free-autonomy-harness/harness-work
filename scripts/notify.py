@@ -390,18 +390,94 @@ def kick_core_dispatch() -> None:
         print(f"[notify] cannot kick dispatch (очередь подхватит cron/events): {exc}", file=sys.stderr)
 
 
+INTEGRATIONS_DEFAULT_REPO = "free-autonomy-harness/harness-integrations"
+# Мarker события в harness-integrations (P4.2): коннектор слушает только его.
+INTEGRATIONS_EVENT_TYPE = "harness-event"
+
+
+def integrations_credentials() -> tuple[str, str]:
+    """(token, repo) для repository_dispatch в harness-integrations (P4.2).
+
+    Токен обязан быть ОТДЕЛЬНЫМ (INTEGRATIONS_GH_TOKEN c actions:write на
+    harness-integrations): GH_TOKEN в notify выдаётся App-токеном со scope
+    только на core-репозиторий, и dispatch во внешний репо отвечал бы 403.
+    Правила:
+    - INTEGRATIONS_GH_TOKEN задан (даже пустой) — используется как есть;
+      workflow всегда передаёт его явно, поэтому пустое значение = осознанный
+      «коннектор отключён» (fail-soft skip, БЕЗ fallback на core-токен);
+    - INTEGRATIONS_GH_TOKEN не задан (ручные прогоны вне workflow) — fallback
+      на GH_TOKEN только при явном INTEGRATIONS_ALLOW_CORE_TOKEN=1: core-scoped
+      токен даёт гарантированный 403 на внешнем репо, поэтому молчаливый
+      fallback превратил бы каждый прогон в шум.
+    INTEGRATIONS_REPO: не задана -> дефолт, пустая (осознанное отключение)
+    -> пустая строка (kick_integrations молча пропустит dispatch).
+    """
+    dedicated = os.environ.get("INTEGRATIONS_GH_TOKEN")
+    if dedicated is not None:
+        token = dedicated.strip()
+    elif os.environ.get("INTEGRATIONS_ALLOW_CORE_TOKEN", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+    ):
+        token = os.environ.get("GH_TOKEN", "").strip()
+    else:
+        token = ""
+    raw_repo = os.environ.get("INTEGRATIONS_REPO")
+    repo = INTEGRATIONS_DEFAULT_REPO if raw_repo is None else raw_repo.strip()
+    return token, repo
+
+
+def integrations_dispatch(repo: str, token: str, payload: dict[str, Any]) -> bool:
+    """POST /repos/{repo}/dispatches; True только при успехе (204 без тела).
+
+    Отдельно от api(): api возвращает None и на успехе (пустое тело), и на
+    HTTP-ошибке, а для integrations нужен явный статус в логе. Fail-soft:
+    403/404 (токен без scope, репо нет) и любая сеть — только строка в
+    stderr, исключение наружу не поднимается и notify не ломает.
+    """
+    req = urllib.request.Request(
+        f"https://api.github.com/repos/{repo}/dispatches",
+        data=json.dumps(payload).encode(),
+        method="POST",
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "Content-Type": "application/json",
+            "User-Agent": "free-autonomy-harness",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            resp.read(1_000_000)
+            return True
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", "replace")[:300]
+        print(
+            f"[notify] integrations dispatch failed: {exc.code} {body} (не влияет на цикл)",
+            file=sys.stderr,
+        )
+        return False
+    except Exception as exc:  # noqa: BLE001
+        print(f"[notify] integrations dispatch error: {exc} (не влияет на цикл)", file=sys.stderr)
+        return False
+
+
 def kick_integrations(event_type: str, title: str, detail: str = "", url: str = "") -> None:
     """P4.2: событие в harness-integrations (Telegram и др.), fail-soft.
 
     repository_dispatch типа `harness-event` с payload {type,title,detail,url}.
-    Недоступность коннектора не влияет на цикл (ошибка — только в лог).
+    Токен — отдельный INTEGRATIONS_GH_TOKEN (см. integrations_credentials):
+    основной GH_TOKEN имеет scope только на core. Недоступность коннектора
+    (403/404/сеть) и пустой INTEGRATIONS_REPO не влияют на цикл.
     """
-    token = os.environ.get("GH_TOKEN", "").strip()
-    if not token:
+    token, repo = integrations_credentials()
+    if not token or not repo:
+        print("[notify] integrations skipped: нет токена или репо (fail-soft)", file=sys.stderr)
         return
-    repo = os.environ.get("INTEGRATIONS_REPO", "free-autonomy-harness/harness-integrations").strip()
     payload = {
-        "event_type": "harness-event",
+        "event_type": INTEGRATIONS_EVENT_TYPE,
         "client_payload": {
             "type": event_type,
             "title": title,
@@ -409,11 +485,8 @@ def kick_integrations(event_type: str, title: str, detail: str = "", url: str = 
             "url": url,
         },
     }
-    try:
-        api("POST", f"/repos/{repo}/dispatches", token, payload)
+    if integrations_dispatch(repo, token, payload):
         print(f"[notify] integrations kicked: {event_type}")
-    except Exception as exc:  # noqa: BLE001
-        print(f"[notify] integrations dispatch failed (не влияет на цикл): {exc}", file=sys.stderr)
 
 
 def main() -> int:

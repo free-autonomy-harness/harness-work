@@ -46,9 +46,43 @@ jobs:
           permission-issues: write
           permission-contents: read
 
+      # P4.2: отдельный токен для harness-event в harness-integrations.
+      # Core-токен имеет scope только на harness-core — dispatch во внешний
+      # репо отвечал бы 403, поэтому событие шлётся отдельным токеном.
+      - name: Resolve integrations repo (P4.2)
+        id: integrations
+        env:
+          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/harness-integrations' }}
+        run: |
+          name="${INTEGRATIONS_REPO#*/}"
+          if [ -z "$name" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "INTEGRATIONS_REPO пуст — harness-event пропущен (fail-soft)"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+            echo "name=$name" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Integrations dispatch token (только harness-integrations)
+        id: integrations-token
+        # Fail-soft: пустая переменная и отсутствие доступа App к репо не
+        # должны ронять notify — его главная работа, dispatch core/publish.
+        if: steps.integrations.outputs.skip != 'true'
+        continue-on-error: true
+        uses: actions/create-github-app-token@v2
+        with:
+          app-id: ${{ secrets.APP_ID }}
+          private-key: ${{ secrets.APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          # repositories ждёт имя БЕЗ owner (owner передан отдельно выше).
+          repositories: ${{ steps.integrations.outputs.name }}
+          permission-actions: write
+
       - name: Dispatch core/publish
         env:
           GH_TOKEN: ${{ steps.core-token.outputs.token }}
+          INTEGRATIONS_GH_TOKEN: ${{ steps.integrations-token.outputs.token }}
+          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/harness-integrations' }}
           CORE_REPO: ${{ vars.HARNESS_CORE_REPO || format('{0}/harness-core', github.repository_owner) }}
           WORK_REPO: ${{ github.repository }}
           ARTIFACT_DIR: artifact
