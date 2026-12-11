@@ -398,7 +398,7 @@ def render_comment(verdict: dict[str, Any], *, live_url: str, shots: list[Path])
 
 
 CARD_MARKER = "<!-- test-user-card v1 -->"
-CHRONICLE_URL = "https://free-autonomy-harness.github.io/harness-chronicle/"
+CHRONICLE_URL = "https://free-autonomy-harness.github.io/fah-chronicle/"
 
 
 def upsert_project_card(
