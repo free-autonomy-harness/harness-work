@@ -1,4 +1,4 @@
-"""P4.2: отдельный токен/repo для harness-event в harness-integrations.
+"""P4.2: отдельный токен/repo для harness-event в fah-connection.
 
 GH_TOKEN в notify — App-токен со scope только на core; repository_dispatch
 во внешний репо отвечал бы 403. Фиксируется: выбор токена (dedicated,
@@ -40,7 +40,7 @@ EVENT = {
 
 def http_error(code: int, body: bytes = b'{"message": "not accessible"}') -> urllib.error.HTTPError:
     return urllib.error.HTTPError(
-        "https://api.github.com/repos/o/harness-integrations/dispatches",
+        "https://api.github.com/repos/o/fah-connection/dispatches",
         code,
         "Forbidden" if code == 403 else "Not Found",
         None,
@@ -52,12 +52,12 @@ class CredentialsTest(unittest.TestCase):
     def test_dedicated_token_and_repo_preferred(self) -> None:
         env = {
             "INTEGRATIONS_GH_TOKEN": "int-tok",
-            "INTEGRATIONS_REPO": "o/harness-integrations",
+            "INTEGRATIONS_REPO": "o/fah-connection",
             "GH_TOKEN": "core-tok",
         }
         with mock.patch.dict(os.environ, env, clear=True):
             self.assertEqual(
-                notify.integrations_credentials(), ("int-tok", "o/harness-integrations")
+                notify.integrations_credentials(), ("int-tok", "o/fah-connection")
             )
 
     def test_empty_dedicated_token_is_explicit_skip_without_fallback(self) -> None:
@@ -80,7 +80,7 @@ class CredentialsTest(unittest.TestCase):
     def test_repo_unset_is_default_empty_is_skip(self) -> None:
         with mock.patch.dict(os.environ, {"INTEGRATIONS_GH_TOKEN": "t"}, clear=True):
             _, repo = notify.integrations_credentials()
-        self.assertEqual(repo, "free-autonomy-harness/harness-integrations")
+        self.assertEqual(repo, "free-autonomy-harness/fah-connection")
         env = {"INTEGRATIONS_GH_TOKEN": "t", "INTEGRATIONS_REPO": "  "}
         with mock.patch.dict(os.environ, env, clear=True):
             _, repo = notify.integrations_credentials()
@@ -97,14 +97,14 @@ class KickIntegrationsTest(unittest.TestCase):
 
         env = {
             "INTEGRATIONS_GH_TOKEN": "int-tok",
-            "INTEGRATIONS_REPO": "o/harness-integrations",
+            "INTEGRATIONS_REPO": "o/fah-connection",
         }
         with mock.patch.dict(os.environ, env, clear=True):
             with mock.patch.object(notify, "integrations_dispatch", side_effect=fake_dispatch):
                 notify.kick_integrations("publish_dispatched", "[sandbox] #10", detail="d", url="u")
         self.assertEqual(len(calls), 1)
         repo, token, payload = calls[0]
-        self.assertEqual((repo, token), ("o/harness-integrations", "int-tok"))
+        self.assertEqual((repo, token), ("o/fah-connection", "int-tok"))
         self.assertEqual(payload["event_type"], "harness-event")
         self.assertEqual(
             payload["client_payload"],
@@ -129,7 +129,7 @@ class KickIntegrationsTest(unittest.TestCase):
                 with mock.patch("urllib.request.urlopen", side_effect=exc):
                     self.assertFalse(
                         notify.integrations_dispatch(
-                            "o/harness-integrations", "t", {"event_type": "harness-event"}
+                            "o/fah-connection", "t", {"event_type": "harness-event"}
                         )
                     )
 
@@ -171,7 +171,7 @@ class NotifyWorkflowTest(unittest.TestCase):
         self.assertEqual(with_["owner"], "${{ github.repository_owner }}")
         # repositories — только имя без owner, из resolve-шага.
         self.assertEqual(with_["repositories"], "${{ steps.integrations.outputs.name }}")
-        self.assertNotIn("harness-integrations", str(with_["repositories"]))
+        self.assertNotIn("fah-connection", str(with_["repositories"]))
         self.assertEqual(with_.get("permission-actions"), "write")
         # repository_dispatch требует ещё и Contents: write (403 без него).
         self.assertEqual(with_.get("permission-contents"), "write")
@@ -186,7 +186,7 @@ class NotifyWorkflowTest(unittest.TestCase):
         env = self.resolve["env"]
         self.assertEqual(
             env["INTEGRATIONS_REPO"],
-            "${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/harness-integrations' }}",
+            "${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/fah-connection' }}",
         )
         self.assertIn('name="${INTEGRATIONS_REPO#*/}"', self.resolve["run"])
         self.assertIn("skip=true", self.resolve["run"])

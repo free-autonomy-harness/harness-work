@@ -390,16 +390,16 @@ def kick_core_dispatch() -> None:
         print(f"[notify] cannot kick dispatch (очередь подхватит cron/events): {exc}", file=sys.stderr)
 
 
-INTEGRATIONS_DEFAULT_REPO = "free-autonomy-harness/harness-integrations"
-# Мarker события в harness-integrations (P4.2): коннектор слушает только его.
+INTEGRATIONS_DEFAULT_REPO = "free-autonomy-harness/fah-connection"
+# Мarker события в fah-connection (P4.2): коннектор слушает только его.
 INTEGRATIONS_EVENT_TYPE = "harness-event"
 
 
 def integrations_credentials() -> tuple[str, str]:
-    """(token, repo) для repository_dispatch в harness-integrations (P4.2).
+    """(token, repo) для repository_dispatch в fah-connection (P4.2).
 
     Токен обязан быть ОТДЕЛЬНЫМ (INTEGRATIONS_GH_TOKEN c actions:write на
-    harness-integrations): GH_TOKEN в notify выдаётся App-токеном со scope
+    fah-connection): GH_TOKEN в notify выдаётся App-токеном со scope
     только на core-репозиторий, и dispatch во внешний репо отвечал бы 403.
     Правила:
     - INTEGRATIONS_GH_TOKEN задан (даже пустой) — используется как есть;
@@ -465,7 +465,7 @@ def integrations_dispatch(repo: str, token: str, payload: dict[str, Any]) -> boo
 
 
 def kick_integrations(event_type: str, title: str, detail: str = "", url: str = "") -> None:
-    """P4.2: событие в harness-integrations (Telegram и др.), fail-soft.
+    """P4.2: событие в fah-connection (Telegram и др.), fail-soft.
 
     repository_dispatch типа `harness-event` с payload {type,title,detail,url}.
     Токен — отдельный INTEGRATIONS_GH_TOKEN (см. integrations_credentials):

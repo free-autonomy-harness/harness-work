@@ -46,13 +46,13 @@ jobs:
           permission-issues: write
           permission-contents: read
 
-      # P4.2: отдельный токен для harness-event в harness-integrations.
+      # P4.2: отдельный токен для harness-event в fah-connection.
       # Core-токен имеет scope только на harness-core — dispatch во внешний
       # репо отвечал бы 403, поэтому событие шлётся отдельным токеном.
       - name: Resolve integrations repo (P4.2)
         id: integrations
         env:
-          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/harness-integrations' }}
+          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/fah-connection' }}
         run: |
           name="${INTEGRATIONS_REPO#*/}"
           if [ -z "$name" ]; then
@@ -63,7 +63,7 @@ jobs:
             echo "name=$name" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Integrations dispatch token (только harness-integrations)
+      - name: Integrations dispatch token (только fah-connection)
         id: integrations-token
         # Fail-soft: пустая переменная и отсутствие доступа App к репо не
         # должны ронять notify — его главная работа, dispatch core/publish.
@@ -85,7 +85,7 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.core-token.outputs.token }}
           INTEGRATIONS_GH_TOKEN: ${{ steps.integrations-token.outputs.token }}
-          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/harness-integrations' }}
+          INTEGRATIONS_REPO: ${{ vars.INTEGRATIONS_REPO || 'free-autonomy-harness/fah-connection' }}
           CORE_REPO: ${{ vars.HARNESS_CORE_REPO || format('{0}/harness-core', github.repository_owner) }}
           WORK_REPO: ${{ github.repository }}
           ARTIFACT_DIR: artifact
