@@ -5,7 +5,7 @@
 для токена агента. Статический YAML-тест
 (``test_agent_token_scope.py``) фиксирует проводку workflow; этот модуль
 исполняет сам скрипт и проверяет runtime-инвариант: immune-репозитории
-(``harness-verify``, ``manage-settings``) в токен попасть не могут.
+(``fah-verify``, ``manage-settings``) в токен попасть не могут.
 """
 from __future__ import annotations
 
@@ -15,10 +15,10 @@ import unittest
 from pathlib import Path
 
 SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "resolve_token_repos.py"
-IMMUNE = "free-autonomy-harness/harness-verify,free-autonomy-harness/manage-settings"
+IMMUNE = "free-autonomy-harness/fah-verify,free-autonomy-harness/manage-settings"
 TARGET = "free-autonomy-harness/harness-sandbox"
 ISSUE = "free-autonomy-harness/harness-core"
-VERIFY = "free-autonomy-harness/harness-verify"
+VERIFY = "free-autonomy-harness/fah-verify"
 MANAGE = "free-autonomy-harness/manage-settings"
 
 
@@ -125,7 +125,7 @@ class ResolveTokenReposTest(unittest.TestCase):
         self.assertIn(MANAGE, result.stderr)
 
     def test_immune_match_is_case_insensitive(self) -> None:
-        result = resolve("free-autonomy-harness/Harness-Verify", ISSUE)
+        result = resolve("free-autonomy-harness/Fah-Verify", ISSUE)
         self.assertEqual(result.returncode, 2)
         self.assertIn("immune", result.stderr.lower())
 
@@ -135,7 +135,7 @@ class ResolveTokenReposTest(unittest.TestCase):
         self.assertIn("acme/secret", result.stderr)
 
     def test_empty_immune_entry_fails_closed(self) -> None:
-        result = resolve(TARGET, ISSUE, immune="free-autonomy-harness/harness-verify,," + MANAGE)
+        result = resolve(TARGET, ISSUE, immune="free-autonomy-harness/fah-verify,," + MANAGE)
         self.assertEqual(result.returncode, 2)
         self.assertIn("immune-list", result.stderr)
 

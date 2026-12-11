@@ -398,7 +398,7 @@ def verify_patch(
     """
     if not checks:
         return []
-    tmp = Path(tempfile.mkdtemp(prefix="harness-verify-"))
+    tmp = Path(tempfile.mkdtemp(prefix="fah-verify-"))
     worktree = tmp / "verifyrepo"
     results: list[dict[str, Any]] = []
     # Проверки манифеста не должны видеть NVIDIA_API_KEY или App-токены.

@@ -10,7 +10,7 @@
   * формат ``owner/name`` по regex ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$;
   * owner совпадает с ``--owner`` (если он передан) — иначе exit 2;
   * пустые значения отклоняются;
-  * репозитории из immune-list (по умолчанию harness-verify и
+  * репозитории из immune-list (по умолчанию fah-verify и
     manage-settings) отклоняются — токен агента не должен получать
     доступ к слою проверки.
 
@@ -30,7 +30,7 @@ from typing import NoReturn
 
 REPO_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 DEFAULT_IMMUNE_LIST = (
-    "free-autonomy-harness/harness-verify,free-autonomy-harness/manage-settings"
+    "free-autonomy-harness/fah-verify,free-autonomy-harness/manage-settings"
 )
 
 
