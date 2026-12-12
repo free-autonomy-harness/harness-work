@@ -56,6 +56,17 @@ self-report: if a check fails, the route is rejected:
 - Before finishing, check the "Done when" criteria of the task with commands in
   `/workspace`. Report only the checks you **actually ran**; do not describe
   commands you did not execute.
+- External requirements are not a `finished` blocker. If the remaining
+  "Done when" items need something the workspace does not have (OAuth token,
+  live prod, post-merge deploy, operator permissions) — do not hold them as a
+  completion condition: move them to `next` as "external verifier / operator"
+  and set `finished: true` once the code and the available checks are ready.
+  Example: a live UI check on prod is only possible after merge+deploy, so it
+  is external, not a `finished` condition.
+- Do not rerun full verification without code changes. If the diff since the
+  previous run is empty and verify is green, either finish (`finished: true`)
+  or escalate the blocker in `next` with an explanation. An empty diff plus a
+  green verify is not a reason for another run.
 - The harness checks only the `Harness verify` list above and the static rules.
   Your textual report "everything passed" has no effect.
 - Do not touch `.git`, `.github/workflows/**`, secrets or dependencies without
@@ -162,6 +173,9 @@ with JSON:
 - If `summary` says "everything is ready" while `next` still has unfinished
   items, that is a contradiction. Either finish the work or leave
   `finished: false`.
-- The number of continuations is not limited: bring the task to a finished
-  result. The task is closed not by a counter but by the testing user (done
-  verdict by the original issue or SPEC).{{MEMORY_SECTION}}
+- The number of continuations is limited: the limit is set by the
+  `HARNESS_MAX_CONTINUES_PER_ISSUE` variable (default 30 — see
+  `Iteration: N / M` in the prompt header). As you approach the limit, stop
+  with a clear `next`: what is done, what remains, and who/what can finish it.
+  Do not loop the same steps. The task is closed not by the counter but by the
+  testing user (done verdict on the original issue or SPEC).{{MEMORY_SECTION}}
